@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "django-pgsnoop"
+version = "0.1.0"
+description = "Authorization-aware multi-model search for Django and PostgreSQL"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+dependencies = ["Django>=5.2,<6.1", "psycopg>=3.1.12"]
+
+[project.optional-dependencies]
+vector = ["pgvector>=0.5"]
+test = ["psycopg[binary]>=3.1.12"]
+
+[tool.setuptools.packages.find]
+include = ["pgsnoop*"]
+
+[tool.setuptools.package-data]
+pgsnoop = ["py.typed"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]

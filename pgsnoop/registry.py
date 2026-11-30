@@ -1,0 +1,112 @@
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, ClassVar, Generic, Literal, TypeVar
+
+from django.db.models import Model, QuerySet
+
+from .fields import TextField
+from .types import RenderedDocument, SearchContext, SearchOptions, SearchProvider, SearchResult
+
+if TYPE_CHECKING:
+    from .strategies import SearchStrategy
+
+ModelT = TypeVar("ModelT", bound=Model)
+IndexT = TypeVar("IndexT", bound="SearchIndex")
+
+
+class SearchIndex(Generic[ModelT]):
+    synchronization: ClassVar[Literal["trigger", "outbox"]] = "trigger"
+    dependencies: ClassVar[tuple[str, ...]] = ()
+    schema_version: ClassVar[int] = 1
+    priority: ClassVar[int] = 0
+    group: ClassVar[str | None] = None
+
+    @classmethod
+    def fields(cls) -> dict[str, TextField]:
+        fields: dict[str, TextField] = {}
+        for base in reversed(cls.__mro__):
+            for name, value in vars(base).items():
+                if isinstance(value, TextField):
+                    fields[name] = value
+                else:
+                    fields.pop(name, None)
+        return fields
+
+    def scope_queryset(
+        self, queryset: QuerySet[ModelT], context: SearchContext
+    ) -> QuerySet[ModelT]:
+        return queryset.none()
+
+    def render(self, instance: ModelT) -> RenderedDocument:
+        values: dict[str, str | None] = {}
+        for name, field in self.fields().items():
+            value = instance
+            for part in field.source.split("__"):
+                if value is None:
+                    break
+                value = getattr(value, part)
+            values[name] = None if value is None else str(value)
+        return RenderedDocument(values)
+
+
+class SearchRegistry:
+    def __init__(self) -> None:
+        self.indexes: dict[type[Model], SearchIndex] = {}
+        self.providers: dict[str, SearchProvider] = {}
+
+    def register(self, model: type[ModelT]) -> Callable[[type[IndexT]], type[IndexT]]:
+        def decorator(index_class: type[IndexT]) -> type[IndexT]:
+            if not issubclass(index_class, SearchIndex):
+                raise TypeError("Register a SearchIndex subclass.")
+            if model in self.indexes:
+                raise ValueError(f"{model._meta.label} is already registered for search.")
+            self.indexes[model] = index_class()
+            return index_class
+
+        return decorator
+
+    def register_provider(self, provider: SearchProvider) -> None:
+        if not provider.key or provider.key in self.providers:
+            raise ValueError("Search provider keys must be nonempty and unique.")
+        self.providers[provider.key] = provider
+
+    def search(
+        self,
+        *,
+        query: str,
+        context: SearchContext,
+        models: Iterable[type[Model]] | None = None,
+        filters: Mapping[type[Model], QuerySet] | None = None,
+        limit: int = 20,
+        using: str | None = None,
+        options: SearchOptions | None = None,
+        strategies: Sequence["SearchStrategy"] | None = None,
+        include_providers: bool | None = None,
+        hydrate: bool = False,
+        embedding: Sequence[float] | None = None,
+    ) -> list[SearchResult]:
+        from .engine import execute
+
+        return execute(
+            self,
+            query,
+            context,
+            models=models,
+            filters=filters,
+            limit=limit,
+            using=using,
+            options=options,
+            strategies=strategies,
+            include_providers=include_providers,
+            hydrate=hydrate,
+            embedding=embedding,
+        )
+
+    def search_deferred(
+        self, *, query: str, context: SearchContext, limit: int = 20
+    ) -> list[SearchResult]:
+        from .engine import execute_deferred
+
+        return execute_deferred(self, query, context, limit)
+
+
+search = SearchRegistry()

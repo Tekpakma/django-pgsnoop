@@ -1,0 +1,52 @@
+from django.db.models import Q
+
+from pgsnoop import KeywordField, RenderedDocument, SearchIndex, TextField, search
+
+from .models import Article, Contract, Customer, PrivateNote
+
+
+@search.register(Customer)
+class CustomerIndex(SearchIndex[Customer]):
+    dependencies = ("country",)
+    title = TextField("name", boost=5)
+    identifier = KeywordField("business_id", boost=10)
+    alternate = KeywordField("alternate_id", boost=8)
+    description = TextField("description")
+    country = TextField("country__name", boost=3)
+
+    def scope_queryset(self, queryset, context):
+        principal = context.attributes.get("principal")
+        if principal is None:
+            return queryset.none()
+        return queryset.filter(Q(owner=principal) | Q(permission__principal=principal))
+
+
+@search.register(Contract)
+class ContractIndex(SearchIndex[Contract]):
+    title = TextField("title", boost=5)
+    number = KeywordField("number")
+    priority = 1
+
+    def scope_queryset(self, queryset, context):
+        return queryset.filter(owner=context.attributes.get("principal"))
+
+
+@search.register(Article)
+class ArticleIndex(SearchIndex[Article]):
+    synchronization = "outbox"
+    dependencies = ("country",)
+    title = TextField("name", boost=5)
+    description = TextField("body")
+    country = TextField("country__name")
+
+    def scope_queryset(self, queryset, context):
+        return queryset.filter(owner=context.attributes.get("principal"))
+
+    def render(self, instance):
+        rendered = super().render(instance)
+        return RenderedDocument(rendered.values, {"length": len(instance.body)})
+
+
+@search.register(PrivateNote)
+class NoteIndex(SearchIndex[PrivateNote]):
+    title = TextField("title")

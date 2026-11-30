@@ -1,2 +1,211 @@
 # django-pgsnoop
-Efficient Postgres Multi Model Search
+
+Unified search for Django models, pages, and actions using PostgreSQL. Search applies live Django queryset permissions before ranking and limiting results. Index updates run in the source transaction or are captured in a PostgreSQL outbox for Python processing.
+
+## Try the command palette
+
+Run the local React demo from this checkout. It requires Node.js 20.19+ or 22.12+, `uv`, and PostgreSQL 14+ server tools on your PATH.
+
+```sh
+./demo/run.sh
+```
+
+Open `http://127.0.0.1:8765/` and press Cmd+K or Ctrl+K to focus search. Try `intermodal freight` for a broad search, `CP-1234` for identifier ranking, `nordwnd` with fuzzy matching on and off, and `quarterly` as Operations and Finance. The palette uses the server’s result order and lets you inspect each hit’s match tier and score. [cmdk filtering options](https://github.com/dip/cmdk#command-cmdk-root)
+
+The launcher builds the frontend, migrates and seeds a temporary PostgreSQL database, and starts Django on loopback. By default it generates 150,000 records across customers, contracts, and articles in addition to the curated examples. The generated data includes separate ownership, shared access, and common search terms that repeat across records. Press Ctrl+C to stop the server and discard its sample data. Set `PGSNOOP_DEMO_PORT` to choose another web port. The user selector is for synthetic demo data. Set `PGSNOOP_DEMO_ROWS` to change the generated corpus size.
+
+```sh
+PGSNOOP_DEMO_ROWS=300000 ./demo/run.sh
+```
+
+## Quick start
+
+Requires Python 3.11+, Django 5.2 or 6.0, PostgreSQL 14+, and psycopg 3. Install from this checkout with `pip install .`. Add `"pgsnoop"` to `INSTALLED_APPS`.
+
+Create a `search_indexes.py` module in your Django app. pgsnoop discovers these modules at startup.
+
+```python
+from pgsnoop import KeywordField, SearchIndex, TextField, search
+
+from .models import Customer
+from .policies import CustomerAccessPolicy
+
+
+@search.register(Customer)
+class CustomerSearch(SearchIndex[Customer]):
+    dependencies = ("country",)
+
+    title = TextField("name", boost=5)
+    business_id = KeywordField("business_id", boost=10)
+    description = TextField("description")
+    country = TextField("country__name")
+
+    def scope_queryset(self, queryset, context):
+        if context.request is None:
+            return queryset.none()
+        return CustomerAccessPolicy.scope_queryset(context.request, queryset)
+```
+
+Generate and review a migration for the registration.
+
+```sh
+python manage.py makemigrations customers --empty --name customer_search
+python manage.py pgsnoop_sql customers.Customer
+```
+
+Copy the emitted `migrations.RunSQL` operation into the new migration. Add dependencies on `("pgsnoop", "0001_initial")` and the migrations that create every referenced table and column. The base migration explicitly installs `pg_trgm`. The trigger migration contains frozen SQL and can be reversed independently of the current Python registration. [Django PostgreSQL migration operations](https://docs.djangoproject.com/en/5.2/ref/contrib/postgres/operations/)
+
+```sh
+python manage.py migrate
+python manage.py check --deploy --tag database --database default
+python manage.py pgsnoop_rebuild customers.Customer
+```
+
+Search through the public registry.
+
+```python
+from pgsnoop import SearchContext, search
+
+results = search.search(
+    query="CP-1234",
+    context=SearchContext(request=request),
+    models=[Customer, Contract],
+    filters={Customer: Customer.objects.filter(country__isnull=False)},
+    limit=20,
+)
+
+payload = {"results": [result.as_dict() for result in results]}
+```
+
+`models` limits the search to the selected registrations. `filters` intersects model querysets with the existing access policy. With `hydrate=True`, search fetches instances in one query per represented model and applies the policy and filter again. `as_dict()` serializes the public result fields without walking the instance.
+
+## Authorization and ranking
+
+`scope_queryset()` defaults to an empty queryset. Return a lazy queryset for the registered model on the supplied alias. Search compiles it into an SQL existence or membership predicate. Access changes take effect on subsequent searches without rewriting documents. Search uses the current statement snapshot on the primary and can see the caller’s writes when it uses the same connection. Separate connections see committed writes.
+
+Every projected title, description, keyword, and metadata value must be visible to anyone allowed to see the source object. When a related field has its own visibility rules, enforce those rules in the root policy or leave that field out of the index. Keep `SearchDocument`, `SearchKeyword`, and `OutboxEvent` on the operator side of your application. Build search suggestions through the same authorized search API.
+
+The default tiers are exact identifier, identifier prefix, exact title, title prefix, full text, and trigram word similarity. A tier sorts by descending score, descending model `priority`, then ascending model label and object ID. Search deduplicates results and skips lower tiers when the authorized results fill the limit. For short identifier prefixes, a bounded keyword probe lets search stop early when authorized matches at the maximum boost fill the page.
+
+Identifiers keep their individual boosts. Full-text field boosts from 1 to 10 map to PostgreSQL weights D (1–2), C (3–4), B (5–7), and A (8–10). The full-text strategy uses PostgreSQL’s `simple` configuration and lets you supply a different set of rank weights in D-to-A order. Trigram matching skips queries with fewer than four alphanumeric characters by default and uses the connection’s `pg_trgm.word_similarity_threshold`.
+
+`pgsnoop.strategies` exposes the built-in strategies and `DEFAULT_STRATEGIES`. Pass a sequence through `strategies=` to change the set. Custom strategies implement `SearchStrategy.match()` and return a `Match` with a Django predicate and numeric score expression. The engine intersects that predicate with the authorized documents.
+
+## Index synchronization
+
+### SQL triggers
+
+The default `synchronization = "trigger"` projects fields from scalar columns, including one-hop forward foreign keys declared in `dependencies`. The migration installs native PostgreSQL statement triggers with transition tables. Inserts, updates, and deletes through Django or SQL are captured in the same transaction, including bulk writes and `QuerySet.update()`. The central document uses the Django content type’s natural key, such as `customers.customer`, and a canonical object ID. This avoids reading or creating rows in `django_content_type` during searches and writes. [PostgreSQL trigger reference](https://www.postgresql.org/docs/15/sql-createtrigger.html)
+
+The document table has a B-tree title key, a GIN search vector, and a trigram GIN index. A companion keyword table indexes normalized identifiers independently and supports both equality and prefix scans with a single B-tree pattern index. Normalization uses PostgreSQL lowercasing. The title and keyword keys store up to 512 characters, queries accept up to 511, and each declared field contributes up to 4,096 characters to the vector. The trigram text contains the first 16,384 characters of the combined fields.
+
+Related-table triggers refresh roots that refer to the old or new related key. Writes to tables participating in these dependencies acquire the same exclusive transaction-level advisory lock. This serializes related writes and prevents a concurrent insert or repoint from missing a related update. These writes and maintenance use READ COMMITTED. Keep transactions short, and prefer direct fields or a different projection if this write contention is significant.
+
+For SQL indexes, use up to 32 fields on managed single-table models with integer, UUID, or bounded character primary keys. Forward dependencies require database constraints. Reverse or many-to-many paths, multi-table inheritance, direct writes to partitions, and trigger-disabled or `TRUNCATE` imports require explicit handling. Reconcile after an import, or rebuild if it may have changed existing documents. Trigger SQL resolves unqualified names using the database search path. Use the same trusted schema path for migrations, writes, reads, and maintenance.
+
+### Python outbox
+
+Set `synchronization = "outbox"` and generate triggers the same way. Override `render(instance)` when projection needs Python logic. It returns a `RenderedDocument` with declared field names mapped to strings or `None`, and optional JSON metadata.
+
+```python
+from pgsnoop import RenderedDocument, SearchIndex, TextField, search
+
+
+@search.register(Article)
+class ArticleSearch(SearchIndex[Article]):
+    synchronization = "outbox"
+    title = TextField("title")
+    description = TextField("body")
+
+    def scope_queryset(self, queryset, context):
+        return queryset.filter(is_published=True)
+
+    def render(self, article):
+        return RenderedDocument(
+            {"title": article.title, "description": summarize_plain_text(article.body)},
+            {"section": article.section_slug},
+        )
+```
+
+Source triggers deduplicate events per object and increment their revisions. A pending event hides any existing document until the new projection is published. Workers claim due batches with `FOR UPDATE SKIP LOCKED`, publish and acknowledge the claimed revision atomically, and retry failures with exponential backoff capped at an hour. A crash rolls back the claim and any uncommitted changes. Keep rendering local and free of side effects, since a worker holds the claimed rows during the batch and writers to the same objects can wait for it.
+
+For inputs outside the supported dependency declarations, capture affected root IDs with an explicit database trigger or call `pgsnoop.outbox.enqueue()` inside the same transaction and on the same connection as the source change. All mutation paths for such inputs must participate, including bulk and raw SQL writers.
+
+Run the worker and reconciliation from cron, a process supervisor, or a scheduler of your choice.
+
+```sh
+python manage.py pgsnoop_worker --batch-size 100 --batches 10
+python manage.py pgsnoop_inspect
+python manage.py pgsnoop_reconcile
+python manage.py pgsnoop_rebuild customers.Customer
+```
+
+Reconciliation repairs missing, obsolete, and orphaned documents in batches. Use `pgsnoop_reconcile --full` to refresh existing same-version documents after suspected drift. Rebuild refreshes the selected indexes in place and drains due outbox work up to the captured queue boundary. A rebuild can temporarily hide Python documents that are awaiting refresh. Inspection reports versions, backlog, and retry counts.
+
+When you change indexed fields or synchronization mode, bump `schema_version`. When the generated SQL changes, reverse the old trigger operations and install the newly generated ones in a new migration. Rebuild after deployment. Stop older Python workers during an incompatible renderer rollout. Search omits documents whose schema version differs from the current registration. Deployment checks detect missing extensions and missing, disabled, or out-of-date triggers.
+
+## Connection settings
+
+Search defaults to 20 results, with a configurable maximum of 100, a query length limit of 256 characters, and a 100 ms database query budget. Budget exhaustion can return partial results, and optional hydration can be incomplete. The budget limits PostgreSQL statements and later strategy execution. Connection setup, Python policy code, and inline provider work can add time.
+
+```python
+PGSNOOP_SEARCH_ALIAS = "search"
+PGSNOOP_OPTIONS = {
+    "max_limit": 50,
+    "max_query_length": 256,
+    "timeout_ms": 80,
+    "work_mem_kb": 4096,
+    "jit": False,
+}
+```
+
+Use a dedicated alias connected to the same primary database and schema as the source and index. Read replicas can lag permission revocations. Querysets supplied in `filters` must use the chosen alias. Per-call `using=` and `options=SearchOptions(...)` override the defaults. Search settings are transaction-local and honor a shorter connection statement timeout. Maintenance commands use `--database` to select the write connection.
+
+## Providers and semantic search
+
+Register an object implementing the typed `SearchProvider` interface with `search.register_provider(provider)`. Give it a unique `key`, a ranking `tier`, and a `deferred` flag. Its `search(query, context, *, limit)` method yields unique authorized `ProviderHit` records in descending score order with stable key ordering for ties. The provider owns its permission check and must apply it before taking its limit. Providers can supply a group, URL, and metadata.
+
+Local page and action providers can run inline. External or AI providers should set `deferred = True` and be called explicitly through `search.search_deferred()` from a separate request or job. Regular search never calls deferred providers. A `models=` selection excludes inline providers by default. Pass `include_providers=True` to include them.
+
+For optional semantic search, install `pip install '.[vector]'`, make the PostgreSQL pgvector extension available on the server, add `"pgsnoop.vector"` to `INSTALLED_APPS`, and run its migrations. The optional app stores 384-dimensional cosine embeddings with an HNSW index. Generate vectors outside the search request. Use `pgsnoop.vector.strategies.store_embedding(document_id, revision, vector)` to publish an embedding for its current document revision. Derive embeddings only from content visible to everyone authorized for the document.
+
+```python
+from pgsnoop.strategies import DEFAULT_STRATEGIES
+from pgsnoop.vector.strategies import SemanticMatch
+
+results = search.search(
+    query="container freight",
+    context=SearchContext(request=request),
+    strategies=(*DEFAULT_STRATEGIES, SemanticMatch()),
+    embedding=query_vector,
+)
+```
+
+Semantic matches use the same authorization and pending-event predicates and ignore embeddings from older revisions. HNSW retrieval is approximate. Highly selective policies can reduce recall. PostgreSQL may choose an exact scan when the filtered set is small. [pgvector filtering documentation](https://github.com/pgvector/pgvector#filtering)
+
+## PostgreSQL integration tests and benchmark
+
+Point the test suite at a PostgreSQL server where the role can create a test database and install `pg_trgm`.
+
+```sh
+pip install -e '.[test]'
+PGDATABASE=pgsnoop PGUSER=postgres python -m django test tests --settings=tests.settings
+```
+
+For the vector integration test, install the `vector` extra and make pgvector available to the test server, then set `PGSNOOP_TEST_VECTOR=1`. The suite covers live permission revocation, unauthorized fuzzy and metadata results, ranking, query counts, bulk and raw SQL mutations, transaction rollbacks, concurrent writes, outbox recovery, and index maintenance.
+
+For performance testing, create an empty disposable database.
+
+```sh
+export PGDATABASE=pgsnoop_bench
+createdb "$PGDATABASE"
+python -m django migrate --settings=tests.settings
+python -m tests.benchmark --rows 120000 --repeats 50 --plans /tmp/pgsnoop-plans
+```
+
+The benchmark uses two models, 32 owners, and explicit access grants. It measures the public API and writes `EXPLAIN (ANALYZE, BUFFERS)` for the actual SQL at each executed tier. Use `--reuse` to repeat measurement against the same dataset.
+
+
+On PostgreSQL 15.2 and Django 5.2.19, a warm local run over 120,003 documents measured 3.8–15.7 ms p95 for selective queries and misses, and 40.8 ms for broad full-text search. The plans used the keyword and title B-trees and the full-text and trigram GIN indexes. The broad term matched about 54,000 documents before authorization and ranking. These figures come from one client and one permission scope with JIT disabled. Measure with your data, policies, and traffic before setting a production latency target.
+
+A separate 20,000-embedding run used HNSW for the authorized semantic shortlist.

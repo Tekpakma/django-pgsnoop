@@ -1,0 +1,116 @@
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from enum import IntEnum
+from typing import Any, Protocol, TypedDict
+
+from django.db.models import Model
+from django.http import HttpRequest
+
+
+class Tier(IntEnum):
+    IDENTIFIER = 10
+    IDENTIFIER_PREFIX = 20
+    TITLE = 30
+    TITLE_PREFIX = 40
+    FULL_TEXT = 50
+    FUZZY = 60
+    SEMANTIC = 70
+
+
+@dataclass(frozen=True, slots=True)
+class SearchContext:
+    request: HttpRequest | None = None
+    attributes: Mapping[str, Any] = field(default_factory=dict)
+
+
+class SearchResultData(TypedDict):
+    object_id: str
+    title: str
+    description: str
+    group: str
+    tier: int
+    score: float
+    metadata: dict[str, Any]
+    model: str | None
+    provider: str | None
+    url: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class SearchResult:
+    object_id: str
+    title: str
+    description: str
+    group: str
+    tier: int
+    score: float
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+    model: type[Model] | None = None
+    instance: Model | None = None
+    provider: str | None = None
+    url: str | None = None
+
+    def as_dict(self) -> SearchResultData:
+        """Serialize public result fields without traversing a hydrated model instance."""
+        return {
+            "object_id": self.object_id,
+            "title": self.title,
+            "description": self.description,
+            "group": self.group,
+            "tier": int(self.tier),
+            "score": self.score,
+            "metadata": dict(self.metadata),
+            "model": self.model._meta.label_lower if self.model else None,
+            "provider": self.provider,
+            "url": self.url,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderHit:
+    key: str
+    title: str
+    description: str = ""
+    url: str | None = None
+    group: str | None = None
+    score: float = 0.0
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+
+
+class SearchProvider(Protocol):
+    key: str
+    tier: int
+    deferred: bool
+
+    def search(self, query: str, context: SearchContext, *, limit: int) -> Iterable[ProviderHit]:
+        """Yield unique authorized hits ordered by descending score and ascending key."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class SearchOptions:
+    max_limit: int = 100
+    max_query_length: int = 256
+    timeout_ms: int = 100
+    work_mem_kb: int | None = None
+    jit: bool | None = None
+
+    def __post_init__(self):
+        if min(self.max_limit, self.max_query_length, self.timeout_ms) < 1:
+            raise ValueError("Search limits and timeout must be positive.")
+        if self.max_query_length > 511:
+            raise ValueError("Search text is limited to 511 characters.")
+        if self.work_mem_kb is not None and self.work_mem_kb < 64:
+            raise ValueError("PostgreSQL work_mem must be at least 64 kB.")
+
+
+@dataclass(frozen=True, slots=True)
+class RenderedDocument:
+    values: Mapping[str, str | None]
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class SearchQueryInput:
+    text: str
+    embedding: Sequence[float] | None = None

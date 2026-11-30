@@ -1,0 +1,34 @@
+from django.db.models import Count, Min, Q
+from django.db.models.functions import Now
+
+from pgsnoop.management.base import IndexCommand
+from pgsnoop.models import OutboxEvent, SearchDocument
+
+
+class Command(IndexCommand):
+    help = "Report per-model index versions, backlog and retry state for operators."
+
+    def handle(self, *args, **options):
+        using = options["database"]
+        for model, index in self.registrations(options["models"]):
+            label = model._meta.label_lower
+            versions = dict(
+                SearchDocument.objects.using(using)
+                .filter(content_type=label)
+                .values_list("schema_version")
+                .annotate(total=Count("pk"))
+                .order_by("schema_version")
+            )
+            queue = (
+                OutboxEvent.objects.using(using)
+                .filter(content_type=label)
+                .aggregate(
+                    pending=Count("pk"),
+                    due=Count("pk", filter=Q(available_at__lte=Now())),
+                    failed=Count("pk", filter=Q(attempts__gt=0)),
+                    next_attempt=Min("available_at"),
+                )
+            )
+            self.stdout.write(
+                f"{label} expected_version={index.schema_version} versions={versions} {queue}"
+            )
