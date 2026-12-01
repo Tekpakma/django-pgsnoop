@@ -246,3 +246,20 @@ kbd {
   .input-row input { font-size: 15px; }
   .result { gap: 7px; }
 }
+
+.result-arrow { color: var(--muted); }
+.assistant-result { margin-top: 6px; }
+.assistant-result .result-icon { color: var(--accent); background: #254035; }
+.assistant-result .result-copy > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.assistant-content p { color: var(--muted); font-size: 13px; line-height: 1.55; }
+.assistant-answer { margin-top: 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.assistant-sources { margin-top: 17px; }
+.assistant-sources h3 { font-size: 12px; }
+.assistant-sources ul { margin: 7px 0 0; padding-left: 17px; font-size: 12px; color: var(--muted); }
+.assistant-sources li + li { margin-top: 5px; }
+.route-page { max-width: 760px; }
+.route-page h1 { margin: 20px 0; font-size: clamp(29px, 5vw, 45px); letter-spacing: -.04em; }
+.route-content { padding: 18px; color: var(--muted); font-size: 14px; line-height: 1.55; }
+.route-content p + p { margin-top: 10px; }
+.route-content .detail-fields { margin: 0; padding: 0; border-top: 0; }
+.back-link { display: inline-flex; gap: 7px; align-items: center; color: var(--accent); font-size: 13px; }

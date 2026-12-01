@@ -18,6 +18,12 @@ The launcher builds the frontend, migrates and seeds a temporary PostgreSQL data
 PGSNOOP_DEMO_ROWS=300000 ./demo/run.sh
 ```
 
+### Navigation and Ask AI
+
+Search for `search help` or switch to Operations and search for `manifest`. Selecting either page in the cmdk list opens its TanStack Router destination. Django supplies the route suggestions through the existing search provider and checks access again when the manifest loads. [TanStack code-based routing](https://tanstack.com/router/latest/docs/routing/code-based-routing)
+
+Select **Ask AI** at the bottom of the same list to see an answer and its search context. The default demo builds a local answer from the matching records. To use Cloudflare Workers AI, set `PGSNOOP_DEMO_CF_ACCOUNT_ID`, `PGSNOOP_DEMO_CF_API_TOKEN`, and `PGSNOOP_DEMO_CF_MODEL` in the server environment before running `./demo/run.sh`. The separate AI request sends the question and up to five authorized sample excerpts after selection. [Cloudflare Workers AI API](https://developers.cloudflare.com/workers-ai/configuration/open-ai-compatibility/)
+
 ## Quick start
 
 Requires Python 3.11+, Django 5.2 or 6.0, PostgreSQL 14+, and psycopg 3. Install from this checkout with `pip install .`. Add `"pgsnoop"` to `INSTALLED_APPS`.

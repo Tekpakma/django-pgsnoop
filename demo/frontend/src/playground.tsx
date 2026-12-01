@@ -1,9 +1,13 @@
+import { useNavigate } from "@tanstack/react-router";
 import { Command } from "cmdk";
 import {
-  ArrowDown, ArrowUp, BookOpen, Building2, ChevronDown, CornerDownLeft,
-  Database, FileText, ScanText, Search, ShieldCheck, Zap,
+  ArrowDown, ArrowUp, ArrowUpRight, BookOpen, Building2, ChevronDown, CornerDownLeft,
+  FileText, ScanText, Search, ShieldCheck,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import type { ReactNode } from "react";
+import { AssistantCommand, AssistantDetails, useAssistant } from "./assistant";
+import { navigationFor } from "./navigation";
 
 type Hit = {
   object_id: string;
@@ -35,7 +39,7 @@ const examples = [
   { query: "nordwnd", label: "Typo" },
   { query: "biopharmaceutical", label: "Full text" },
   { query: "quarterly", label: "Finance access" },
-  { query: "manifest", label: "Action" },
+  { query: "manifest", label: "Open a page" },
 ];
 
 const tiers: Record<number, string> = {
@@ -52,7 +56,6 @@ const sources = {
   "catalog.customer": { label: "Customer", icon: Building2 },
   "catalog.contract": { label: "Contract", icon: FileText },
   "catalog.article": { label: "Article", icon: BookOpen },
-  Actions: { label: "Action", icon: Zap },
   Pages: { label: "Page", icon: BookOpen },
 };
 
@@ -76,6 +79,23 @@ function hitSource(hit: Hit) {
 
 function TierLabel({ tier }: { tier: number }) {
   return <span className="tier" data-tier={tier}>{tiers[tier] ?? `Tier ${tier}`}</span>;
+}
+
+function ResultItem({ hit, persona, onSelect }: {
+  hit: Hit;
+  persona: string;
+  onSelect: (hit: Hit) => void;
+}) {
+  const { label, icon: Icon } = hitSource(hit);
+  return (
+    <Command.Item className="result" value={hitKey(hit)} onSelect={() => onSelect(hit)}>
+      <span className="result-icon"><Icon size={18} aria-hidden="true" /></span>
+      <span className="result-copy"><strong>{hit.title}</strong><span>{label}</span></span>
+      {navigationFor(hit.provider, hit.object_id, persona)
+        ? <ArrowUpRight size={16} className="result-arrow" aria-hidden="true" />
+        : <TierLabel tier={hit.tier} />}
+    </Command.Item>
+  );
 }
 
 function ResultDetails({ hit }: { hit?: Hit }) {
@@ -108,27 +128,8 @@ function ResultDetails({ hit }: { hit?: Hit }) {
   );
 }
 
-export function Playground() {
-  const [controls, setControls] = useState<Controls & { revision: number }>({
-    query: "nordwind", persona: "operations", source: "all", fuzzy: true, revision: 0,
-  });
+function useSearch({ query, persona, source, fuzzy, revision }: Controls & { revision: number }) {
   const [response, setResponse] = useState<{ revision: number; status: SearchStatus } | null>(null);
-  const [selectedKey, setSelectedKey] = useState<string | null>(null);
-  const inputRef = useRef<HTMLInputElement>(null);
-  const { query, persona, source, fuzzy, revision } = controls;
-  const status = response?.revision === revision ? response.status : null;
-
-  useEffect(() => {
-    function focusSearch(event: KeyboardEvent) {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
-        event.preventDefault();
-        inputRef.current?.focus();
-        inputRef.current?.select();
-      }
-    }
-    window.addEventListener("keydown", focusSearch);
-    return () => window.removeEventListener("keydown", focusSearch);
-  }, []);
 
   useEffect(() => {
     if (!query.trim()) return;
@@ -157,6 +158,104 @@ export function Playground() {
     };
   }, [query, persona, source, fuzzy, revision]);
 
+  return response?.revision === revision ? response.status : null;
+}
+
+function SearchControls({ controls, onChange }: {
+  controls: Controls;
+  onChange: (changes: Partial<Controls>) => void;
+}) {
+  const { persona, source, fuzzy } = controls;
+  return (
+    <div className="controls">
+      <label className="select-control">
+        <ShieldCheck size={17} aria-hidden="true" />
+        <span>Search as</span>
+        <select value={persona} onChange={(event) => onChange({ persona: event.target.value })}>
+          <option value="operations">Operations</option>
+          <option value="finance">Finance</option>
+          <option value="guest">Guest</option>
+        </select>
+        <ChevronDown size={14} className="select-chevron" aria-hidden="true" />
+      </label>
+      <label className="select-control">
+        <span>Source</span>
+        <select value={source} onChange={(event) => onChange({ source: event.target.value })}>
+          <option value="all">All sources</option>
+          <option value="customers">Customers</option>
+          <option value="contracts">Contracts</option>
+          <option value="articles">Articles</option>
+          <option value="commands">Pages &amp; actions</option>
+        </select>
+        <ChevronDown size={14} className="select-chevron" aria-hidden="true" />
+      </label>
+      <button type="button" className="fuzzy-toggle" aria-pressed={fuzzy}
+        onClick={() => onChange({ fuzzy: !fuzzy })}>
+        <span aria-hidden="true" className="switch"><span /></span>
+        Fuzzy matching
+      </button>
+    </div>
+  );
+}
+
+function SearchResults({ query, persona, status, onSelect, children }: {
+  query: string;
+  persona: string;
+  status: SearchStatus | null;
+  onSelect: (hit: Hit) => void;
+  children: ReactNode;
+}) {
+  const payload = status?.kind === "ready" ? status.payload : null;
+  const hits = payload?.results ?? [];
+  const pending = Boolean(query) && status === null;
+  const notice = status?.kind === "error" ? status.message
+    : query ? "No results for this search."
+    : "Enter an identifier, title, or keyword.";
+
+  return (
+    <>
+      <div className="results-bar">
+        <span>Results</span>
+        <span role="status" aria-live="polite">
+          {payload ? `${hits.length} ${hits.length === 1 ? "result shown" : "results shown"} · ${payload.elapsed_ms.toFixed(1)} ms` : null}
+        </span>
+      </div>
+
+      <Command.List className="results-list" label="Search results">
+        {pending ? <Command.Loading className="list-message">Searching…</Command.Loading> : null}
+        {!pending && hits.length === 0 ? <div className="list-message">{notice}</div> : null}
+        {hits.map((hit) => (
+          <ResultItem key={hitKey(hit)} hit={hit} persona={persona} onSelect={onSelect} />
+        ))}
+        {query && !pending ? children : null}
+      </Command.List>
+    </>
+  );
+}
+
+export function Playground() {
+  const [controls, setControls] = useState<Controls & { revision: number }>({
+    query: "nordwind", persona: "operations", source: "all", fuzzy: true, revision: 0,
+  });
+  const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const assistant = useAssistant();
+  const inputRef = useRef<HTMLInputElement>(null);
+  const navigate = useNavigate();
+  const { query, persona, source, fuzzy, revision } = controls;
+  const status = useSearch(controls);
+
+  useEffect(() => {
+    function focusSearch(event: KeyboardEvent) {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        inputRef.current?.focus();
+        inputRef.current?.select();
+      }
+    }
+    window.addEventListener("keydown", focusSearch);
+    return () => window.removeEventListener("keydown", focusSearch);
+  }, []);
+
   function updateSearch(changes: Partial<Controls>) {
     const next = { ...controls, ...changes };
     if (next.query === query && next.persona === persona && next.source === source && next.fuzzy === fuzzy) {
@@ -164,114 +263,70 @@ export function Playground() {
     }
     setControls({ ...next, revision: revision + 1 });
     setSelectedKey(null);
+    assistant.dismiss();
   }
 
-  const payload = status?.kind === "ready" ? status.payload : null;
-  const hits = payload?.results ?? [];
+  function selectHit(hit: Hit) {
+    assistant.dismiss();
+    const destination = navigationFor(hit.provider, hit.object_id, persona);
+    if (destination) {
+      void navigate(destination);
+    } else {
+      setSelectedKey(hitKey(hit));
+    }
+  }
+
+  const hits = status?.kind === "ready" ? status.payload.results : [];
   const selected = hits.find((hit) => hitKey(hit) === selectedKey) ?? hits[0];
-  const pending = Boolean(query.trim()) && status === null;
-  const notice = status?.kind === "error" ? status.message
-    : query.trim() ? "No results for this search."
-    : "Enter an identifier, title, or keyword.";
 
   return (
-    <>
-      <header className="app-header">
-        <div className="header-inner">
-          <div className="wordmark"><span><Database size={16} aria-hidden="true" /></span> pgsnoop</div>
-          <div className="environment"><span aria-hidden="true" /> Local PostgreSQL</div>
-        </div>
-      </header>
-      <main>
-        <div className="page-intro">
-          <h1>Search playground</h1>
-          <p>Explore ranking, fuzzy matching, and access rules{datasetLabel}</p>
-        </div>
+    <main>
+      <div className="page-intro">
+        <h1>Search playground</h1>
+        <p>Explore ranking, fuzzy matching, and access rules{datasetLabel}</p>
+      </div>
 
-        <div className="controls">
-          <label className="select-control">
-            <ShieldCheck size={17} aria-hidden="true" />
-            <span>Search as</span>
-            <select value={persona} onChange={(event) => updateSearch({ persona: event.target.value })}>
-              <option value="operations">Operations</option>
-              <option value="finance">Finance</option>
-              <option value="guest">Guest</option>
-            </select>
-            <ChevronDown size={14} className="select-chevron" aria-hidden="true" />
-          </label>
-          <label className="select-control">
-            <span>Source</span>
-            <select value={source} onChange={(event) => updateSearch({ source: event.target.value })}>
-              <option value="all">All sources</option>
-              <option value="customers">Customers</option>
-              <option value="contracts">Contracts</option>
-              <option value="articles">Articles</option>
-              <option value="commands">Pages &amp; actions</option>
-            </select>
-            <ChevronDown size={14} className="select-chevron" aria-hidden="true" />
-          </label>
-          <button type="button" className="fuzzy-toggle" aria-pressed={fuzzy}
-            onClick={() => updateSearch({ fuzzy: !fuzzy })}>
-            <span aria-hidden="true" className="switch"><span /></span>
-            Fuzzy matching
-          </button>
-        </div>
+      <SearchControls controls={controls} onChange={updateSearch} />
 
-        <div className="workspace">
-          <section aria-label="Command palette">
-            <Command className="panel palette" label="Catalog search" shouldFilter={false} loop>
-              <div className="input-row">
-                <Search size={21} aria-hidden="true" />
-                <Command.Input ref={inputRef} value={query} autoComplete="off" maxLength={256}
-                  onValueChange={(value) => updateSearch({ query: value })}
-                  placeholder="Search customers, contracts, articles…" />
-                <kbd>{shortcut}</kbd>
-              </div>
-
-              <div className="results-bar">
-                <span>Results</span>
-                <span role="status" aria-live="polite">
-                  {payload ? `${hits.length} ${hits.length === 1 ? "result shown" : "results shown"} · ${payload.elapsed_ms.toFixed(1)} ms` : null}
-                </span>
-              </div>
-
-              <Command.List className="results-list" label="Search results">
-                {pending ? <Command.Loading className="list-message">Searching…</Command.Loading> : null}
-                {!pending && hits.length === 0 ? <div className="list-message">{notice}</div> : null}
-                {hits.map((hit) => {
-                  const key = hitKey(hit);
-                  const { label, icon: Icon } = hitSource(hit);
-                  return (
-                    <Command.Item className="result" key={key} value={key} onSelect={() => setSelectedKey(key)}>
-                      <span className="result-icon"><Icon size={18} aria-hidden="true" /></span>
-                      <span className="result-copy"><strong>{hit.title}</strong><span>{label}</span></span>
-                      <TierLabel tier={hit.tier} />
-                    </Command.Item>
-                  );
-                })}
-              </Command.List>
-              <div className="keyboard-hints" aria-label="Keyboard shortcuts">
-                <span><kbd><ArrowUp size={12} aria-hidden="true" /></kbd><kbd><ArrowDown size={12} aria-hidden="true" /></kbd> Navigate</span>
-                <span><kbd><CornerDownLeft size={13} aria-hidden="true" /></kbd> Inspect</span>
-              </div>
-            </Command>
-
-            <div className="examples">
-              <h2>Try a query</h2>
-              <div className="example-buttons">
-                {examples.map((example) => (
-                  <button type="button" key={example.query}
-                    onClick={() => { updateSearch({ query: example.query }); inputRef.current?.focus(); }}>
-                    <span>{example.label}</span>
-                    <code>{example.query}</code>
-                  </button>
-                ))}
-              </div>
+      <div className="workspace">
+        <section aria-label="Command palette">
+          <Command className="panel palette" label="Catalog search" shouldFilter={false} loop>
+            <div className="input-row">
+              <Search size={21} aria-hidden="true" />
+              <Command.Input ref={inputRef} value={query} autoComplete="off" maxLength={256}
+                onValueChange={(value) => updateSearch({ query: value })}
+                placeholder="Search customers, contracts, articles…" />
+              <kbd>{shortcut}</kbd>
             </div>
-          </section>
-          <ResultDetails hit={selected} />
-        </div>
-      </main>
-    </>
+
+            <SearchResults query={query.trim()} persona={persona} status={status} onSelect={selectHit}>
+              <AssistantCommand
+                query={query.trim()}
+                status={assistant.status}
+                onSelect={() => void assistant.ask({ q: query.trim(), persona, source, fuzzy: fuzzy ? "1" : "0" })}
+              />
+            </SearchResults>
+            <div className="keyboard-hints" aria-label="Keyboard shortcuts">
+              <span><kbd><ArrowUp size={12} aria-hidden="true" /></kbd><kbd><ArrowDown size={12} aria-hidden="true" /></kbd> Navigate</span>
+              <span><kbd><CornerDownLeft size={13} aria-hidden="true" /></kbd> Open or inspect</span>
+            </div>
+          </Command>
+
+          <div className="examples">
+            <h2>Try a query</h2>
+            <div className="example-buttons">
+              {examples.map((example) => (
+                <button type="button" key={example.query}
+                  onClick={() => { updateSearch({ query: example.query }); inputRef.current?.focus(); }}>
+                  <span>{example.label}</span>
+                  <code>{example.query}</code>
+                </button>
+              ))}
+            </div>
+          </div>
+        </section>
+        {assistant.status ? <AssistantDetails status={assistant.status} /> : <ResultDetails hit={selected} />}
+      </div>
+    </main>
   );
 }

@@ -26,3 +26,9 @@ FRONTEND_BUILD = Path(__file__).parent / "frontend" / "dist"
 STATICFILES_DIRS = [("playground", FRONTEND_BUILD)] if FRONTEND_BUILD.is_dir() else []
 PGSNOOP_OPTIONS = {"jit": False}
 DEMO_GENERATED_ROWS = int(os.environ.get("PGSNOOP_DEMO_ROWS", "150000"))
+
+DEMO_WORKERS_AI = (
+    os.environ.get("PGSNOOP_DEMO_CF_ACCOUNT_ID", ""),
+    os.environ.get("PGSNOOP_DEMO_CF_API_TOKEN", ""),
+    os.environ.get("PGSNOOP_DEMO_CF_MODEL", ""),
+)
