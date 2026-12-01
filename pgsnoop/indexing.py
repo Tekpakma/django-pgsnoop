@@ -4,18 +4,25 @@ from dataclasses import dataclass
 
 from django.db import models
 
-from .fields import KeywordField, TextField
+from .fields import KeywordField, StoredField, TextField
 from .registry import SearchIndex
+
+MAX_RELATION_DEPTH = 6
 
 
 @dataclass(frozen=True, slots=True)
 class Column:
-    field: TextField
+    field: TextField | StoredField
     name: str
     column: str
+    # The relation path the column is read through, e.g. "stack__businessgroup".
     relation: str | None = None
     # inet columns render as the bare address, matching str() of the Python value.
     address: bool = False
+
+    @property
+    def stored(self) -> bool:
+        return isinstance(self.field, StoredField)
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,7 +30,41 @@ class Definition:
     model: type[models.Model]
     index: SearchIndex
     columns: tuple[Column, ...]
+    # Every declared relation path and its prefixes, parents first, mapped to the foreign key
+    # of its last hop: "stack" -> Server.stack, "stack__businessgroup" -> Stack.businessgroup.
     relations: dict[str, models.ForeignKey]
+
+
+def parent(path: str) -> str | None:
+    return path.rpartition("__")[0] or None
+
+
+def _relations(model, index):
+    relations = {}
+    for name in index.dependencies:
+        parts = name.split("__")
+        if len(parts) > MAX_RELATION_DEPTH:
+            raise ValueError(f"{name!r} follows more than {MAX_RELATION_DEPTH} foreign keys.")
+        opts = model._meta
+        for depth in range(1, len(parts) + 1):
+            relation = opts.get_field(parts[depth - 1])
+            if (
+                not isinstance(relation, models.ForeignKey)
+                or not relation.concrete
+                or not relation.db_constraint
+                or relation.related_model is model
+                or relation.related_model is opts.model
+                or relation.related_model._meta.proxy
+                or relation.related_model._meta.parents
+                or not relation.related_model._meta.managed
+            ):
+                raise ValueError(
+                    f"{name!r} must follow constrained forward foreign keys to other managed "
+                    "tables."
+                )
+            relations.setdefault("__".join(parts[:depth]), relation)
+            opts = relation.related_model._meta
+    return relations
 
 
 def definition(model: type[models.Model], index: SearchIndex) -> Definition:
@@ -45,49 +86,24 @@ def definition(model: type[models.Model], index: SearchIndex) -> Definition:
     if type(index.priority) is not int or not -2147483648 <= index.priority <= 2147483647:
         raise ValueError("priority must be a PostgreSQL integer.")
     fields = index.fields()
-    if len(fields) > 32:
+    stored = index.stored_fields()
+    if len(fields) + len(stored) > 32:
         raise ValueError("Declare at most 32 fields per search index.")
     if "title" not in fields or isinstance(fields["title"], KeywordField):
         raise ValueError("Declare title as a TextField.")
     if isinstance(fields.get("description"), KeywordField):
         raise ValueError("Declare description as a TextField.")
-    relations = {}
-    for name in index.dependencies:
-        relation = opts.get_field(name)
-        if (
-            not isinstance(relation, models.ForeignKey)
-            or not relation.concrete
-            or not relation.db_constraint
-            or relation.related_model is model
-            or relation.related_model._meta.proxy
-            or relation.related_model._meta.parents
-            or not relation.related_model._meta.managed
-        ):
-            raise ValueError(
-                f"{name!r} must be a constrained forward foreign key to another managed table."
-            )
-        relations[name] = relation
+    relations = _relations(model, index)
 
     columns = []
-    for name, field in fields.items():
+    for name, field in {**fields, **stored}.items():
         path = field.source.split("__")
+        relation_name = "__".join(path[:-1]) or None
+        if relation_name is not None and relation_name not in relations:
+            raise ValueError(f"Declare relational dependency {relation_name!r} for {name!r}.")
         if index.synchronization == "outbox":
-            if len(path) > 1 and path[0] not in relations:
-                raise ValueError(f"Declare relational dependency {path[0]!r} for {name!r}.")
-            if len(path) > 2:
-                raise ValueError(
-                    "Automatic synchronization supports one forward relation per field."
-                )
             continue
-        if len(path) > 2:
-            raise ValueError("SQL fields support only local columns and one-hop foreign keys.")
-        opts_for_field = opts
-        relation_name = None
-        if len(path) == 2:
-            relation_name = path[0]
-            if relation_name not in relations:
-                raise ValueError(f"Declare relational dependency {relation_name!r} for {name!r}.")
-            opts_for_field = relations[relation_name].related_model._meta
+        opts_for_field = relations[relation_name].related_model._meta if relation_name else opts
         source = opts_for_field.pk if path[-1] == "pk" else opts_for_field.get_field(path[-1])
         if not source.concrete or (source.is_relation and path[-1] != source.attname):
             raise ValueError(f"{field.source!r} must resolve to a scalar database column.")

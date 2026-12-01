@@ -31,7 +31,7 @@ Requires Python 3.11+, Django 5.2 to 6.1, PostgreSQL 14+, and psycopg 3. Install
 Create a `search_indexes.py` module in your Django app. pgsnoop discovers these modules at startup.
 
 ```python
-from pgsnoop import KeywordField, SearchIndex, TextField, search
+from pgsnoop import KeywordField, SearchIndex, StoredField, TextField, search
 
 from .models import Customer
 from .policies import CustomerAccessPolicy
@@ -39,13 +39,14 @@ from .policies import CustomerAccessPolicy
 
 @search.register(Customer)
 class CustomerSearch(SearchIndex[Customer]):
-    dependencies = ("country",)
+    dependencies = ("country__region",)
     url_pattern = "/customers/{object_id}"
 
     title = TextField("name", boost=5)
     business_id = KeywordField("business_id", boost=10)
     description = TextField("description")
     country = TextField("country__name")
+    region = StoredField("country__region__name")
 
     def scope_queryset(self, queryset, context):
         if context.request is None:
@@ -66,6 +67,8 @@ python manage.py pgsnoop_rebuild customers.Customer
 pgsnoop’s own migrations and the generated trigger migrations run only on PostgreSQL. On other databases they record the model state and create nothing, so a project can keep a SQLite test configuration. Search itself requires PostgreSQL.
 
 Text, character, integer, UUID, boolean, decimal, and `GenericIPAddressField` columns can be indexed by SQL triggers. Addresses are indexed in their plain form, such as `10.0.0.1`, so identifier and prefix matching work for IP lookups. `url_pattern` or an overridden `url_for(object_id)` sets each result’s `url`.
+
+A `StoredField` is not searched. Its value is returned in each result’s `metadata` under the attribute name, for example to show a related object’s name next to the title; a null value leaves the key out. `dependencies` lists forward foreign key paths of up to six hops, such as `"country__region"`, and fields read through the path or any of its prefixes. Triggers on every table along the path keep the documents current when a related row changes or is repointed.
 
 Search through the public registry.
 
@@ -101,7 +104,7 @@ Identifiers keep their individual boosts. Full-text field boosts from 1 to 10 ma
 
 ### SQL triggers
 
-The default `synchronization = "trigger"` projects fields from scalar columns, including one-hop forward foreign keys declared in `dependencies`. The migration installs native PostgreSQL statement triggers with transition tables. Inserts, updates, and deletes through Django or SQL are captured in the same transaction, including bulk writes and `QuerySet.update()`. The central document uses the Django content type’s natural key, such as `customers.customer`, and a canonical object ID. This avoids reading or creating rows in `django_content_type` during searches and writes. [PostgreSQL trigger reference](https://www.postgresql.org/docs/15/sql-createtrigger.html)
+The default `synchronization = "trigger"` projects fields from scalar columns, including forward foreign key paths declared in `dependencies`. The migration installs native PostgreSQL statement triggers with transition tables. Inserts, updates, and deletes through Django or SQL are captured in the same transaction, including bulk writes and `QuerySet.update()`. The central document uses the Django content type’s natural key, such as `customers.customer`, and a canonical object ID. This avoids reading or creating rows in `django_content_type` during searches and writes. [PostgreSQL trigger reference](https://www.postgresql.org/docs/15/sql-createtrigger.html)
 
 The document table has a B-tree title key, a GIN search vector, and a trigram GIN index. A companion keyword table indexes normalized identifiers independently and supports both equality and prefix scans with a single B-tree pattern index. Normalization uses PostgreSQL lowercasing. The title and keyword keys store up to 512 characters, queries accept up to 511, and each declared field contributes up to 4,096 characters to the vector. The trigram text contains the first 16,384 characters of the combined fields.
 

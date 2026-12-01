@@ -6,7 +6,7 @@ from hashlib import sha256
 from django.db import DEFAULT_DB_ALIAS, connections
 
 from .fields import KeywordField
-from .indexing import definition
+from .indexing import definition, parent
 
 DOCUMENT = '"pgsnoop_searchdocument"'
 KEYWORD = '"pgsnoop_searchkeyword"'
@@ -97,17 +97,24 @@ def sync_function(spec, connection):
         aliases[name] = alias
         joins.append(
             f"LEFT JOIN {table(field.related_model._meta.db_table)} {alias} "
-            f"ON {alias}.{quote(field.target_field.column)} = root.{quote(field.column)}"
+            f"ON {alias}.{quote(field.target_field.column)} = "
+            f"{aliases.get(parent(name), 'root')}.{quote(field.column)}"
         )
     fields = {}
     weights = []
     keywords = []
     projections = []
+    metadata = []
     for number, column in enumerate(spec.columns):
         source_alias = aliases.get(column.relation, "root")
         alias = f"field_{number}"
         value = f"{source_alias}.{quote(column.column)}"
         value = f"host({value})" if column.address else f"{value}::text"
+        if column.stored:
+            # Null stays null so jsonb_strip_nulls leaves the key out.
+            projections.append(f"{value} AS {alias}")
+            metadata.extend((literal(column.name), alias))
+            continue
         projections.append(f"coalesce({value}, '') AS {alias}")
         fields[column.name] = alias
         weights.append((alias, column.field.weight))
@@ -155,6 +162,11 @@ def sync_function(spec, connection):
         ORDER BY document_id, value
         ON CONFLICT (document_id, value) DO UPDATE SET boost = EXCLUDED.boost;
         """
+    metadata_sql = (
+        f"jsonb_strip_nulls(jsonb_build_object({', '.join(metadata)}))"
+        if metadata
+        else "'{}'::jsonb"
+    )
     return f"""
     CREATE OR REPLACE FUNCTION {quote(names(model) + "_sync")}(p_ids text[]) RETURNS void
     LANGUAGE plpgsql AS $pgsnoop$
@@ -172,7 +184,7 @@ def sync_function(spec, connection):
              metadata, schema_version, revision)
         SELECT {label}, object_id, {fields["title"]}, {fields.get("description", "''")},
                left(concat_ws(' ', {", ".join(fields.values())}), 16384), {vector_sql(weights)},
-               '{{}}'::jsonb, {index.schema_version}, 1
+               {metadata_sql}, {index.schema_version}, 1
         FROM ({select_rows}) AS fields
         ORDER BY object_id COLLATE "C"
         {document_update_sql()};
@@ -204,15 +216,40 @@ def _root_columns(spec):
     """Columns of the root table that can change its own document."""
     columns = [spec.model._meta.pk.column]
     columns += [column.column for column in spec.columns if column.relation is None]
-    columns += [relation.column for relation in spec.relations.values()]
+    columns += [
+        relation.column for path, relation in spec.relations.items() if parent(path) is None
+    ]
     return list(dict.fromkeys(columns))
 
 
-def _related_columns(spec, references):
-    names = {name for name, relation in spec.relations.items() if relation in references}
-    columns = [reference.target_field.column for reference in references]
-    columns += [column.column for column in spec.columns if column.relation in names]
-    return list(dict.fromkeys(columns))
+def _path_columns(spec, path):
+    """Columns of the table a relation path reaches that can change a root document: the
+    referenced key, projected columns, and foreign keys followed further."""
+    columns = [spec.relations[path].target_field.column]
+    columns += [column.column for column in spec.columns if column.relation == path]
+    columns += [
+        relation.column for child, relation in spec.relations.items() if parent(child) == path
+    ]
+    return columns
+
+
+def _related_columns(spec, paths):
+    return list(dict.fromkeys(column for path in paths for column in _path_columns(spec, path)))
+
+
+def _hops(spec, path):
+    """Joins from the root to the row a path's last foreign key is stored on, and its alias."""
+    parts = path.split("__")
+    joins, alias = [], "root"
+    for depth in range(1, len(parts)):
+        relation = spec.relations["__".join(parts[:depth])]
+        hop = f"hop_{depth}"
+        joins.append(
+            f"JOIN {table(relation.related_model._meta.db_table)} {hop} "
+            f"ON {hop}.{quote(relation.target_field.column)} = {alias}.{quote(relation.column)}"
+        )
+        alias = hop
+    return "".join(join + " " for join in joins), alias
 
 
 def _events(spec, root, related):
@@ -223,9 +260,9 @@ def _events(spec, root, related):
         ("update", ("old_rows", "new_rows")),
         ("delete", ("old_rows",)),
     ):
-        for number, (source, references) in enumerate([(root, ())] + list(related.items())):
+        for number, (source, paths) in enumerate([(root, ())] + list(related.items())):
             dirty = []
-            if event == "update" and selective and not references:
+            if event == "update" and selective and not paths:
                 # Unchanged projections cannot change the document or its keywords.
                 dirty = _changed_keys(
                     spec.model._meta.pk.column,
@@ -233,25 +270,30 @@ def _events(spec, root, related):
                     [f"{{row}}_row.{root_pk}::text"],
                 )
             elif event == "update" and selective:
-                related_pk = references[0].related_model._meta.pk.column
-                columns = _related_columns(spec, references)
-                for reference in references:
+                for path in paths:
+                    reference = spec.relations[path]
+                    related_pk = reference.related_model._meta.pk.column
+                    joins, alias = _hops(spec, path)
                     column, target = quote(reference.column), quote(reference.target_field.column)
                     keys = " UNION ALL ".join(
-                        _changed_keys(related_pk, columns, [f"{{row}}_row.{target}"])
+                        _changed_keys(
+                            related_pk, _path_columns(spec, path), [f"{{row}}_row.{target}"]
+                        )
                     )
                     dirty.append(
-                        f"SELECT root.{root_pk}::text FROM {root} root "
-                        f"JOIN ({keys}) AS changed(key) ON changed.key = root.{column}"
+                        f"SELECT root.{root_pk}::text FROM {root} root {joins}"
+                        f"JOIN ({keys}) AS changed(key) ON changed.key = {alias}.{column}"
                     )
-            elif not references:
+            elif not paths:
                 dirty = [f"SELECT {root_pk}::text FROM {row}" for row in rows]
             else:
-                for reference in references:
+                for path in paths:
+                    reference = spec.relations[path]
+                    joins, alias = _hops(spec, path)
                     column, target = quote(reference.column), quote(reference.target_field.column)
                     dirty.extend(
-                        f"SELECT root.{root_pk}::text FROM {root} root "
-                        f"JOIN {row} AS changed ON changed.{target} = root.{column}"
+                        f"SELECT root.{root_pk}::text FROM {root} root {joins}"
+                        f"JOIN {row} AS changed ON changed.{target} = {alias}.{column}"
                         for row in rows
                     )
             ids = (
@@ -268,7 +310,9 @@ def _guard_columns(spec, source, root, related):
         if spec.index.synchronization == "trigger":
             return _root_columns(spec)
         # Python renderers can read any root column; only references to related rows race.
-        return [spec.model._meta.pk.column] + [r.column for r in spec.relations.values()]
+        return [spec.model._meta.pk.column] + [
+            relation.column for path, relation in spec.relations.items() if parent(path) is None
+        ]
     if spec.index.synchronization == "trigger":
         return _related_columns(spec, related[source])
     return None
@@ -288,8 +332,8 @@ def trigger_migration(model, index, *, using=DEFAULT_DB_ALIAS):
     prefix = names(model)
     root = table(model._meta.db_table)
     related = {}
-    for relation in spec.relations.values():
-        related.setdefault(table(relation.related_model._meta.db_table), []).append(relation)
+    for path, relation in spec.relations.items():
+        related.setdefault(table(relation.related_model._meta.db_table), []).append(path)
     forward, reverse, triggers = [], [], []
     if related:
         for number, source in enumerate((root, *related)):

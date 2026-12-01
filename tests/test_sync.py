@@ -17,7 +17,7 @@ from pgsnoop.outbox import enqueue, process_batch
 from pgsnoop.strategies import DEFAULT_STRATEGIES
 from pgsnoop.trigger_sql import names
 
-from .catalog.models import Article, Contract, Country, Customer
+from .catalog.models import Article, Contract, Country, Customer, Region
 from .test_async import SlowMatch
 from .test_search import find
 
@@ -118,6 +118,53 @@ class SynchronizationTests(TransactionTestCase):
         country.delete()
         self.assertEqual(find("Barbados"), [])
         self.assertTrue(OutboxEvent.objects.filter(object_id=article.pk).exists())
+
+    def test_stored_fields_follow_relation_chains(self):
+        caribbean, americas = Region.objects.bulk_create(
+            [Region(name="Caribbean"), Region(name="Americas")]
+        )
+        country = Country.objects.create(name="Suriname", region=caribbean)
+        customer = Customer.objects.create(
+            name="Logistics", owner=1, business_id="SR-1", country=country
+        )
+        Article.objects.create(name="Routes", owner=1, country=country, body="Ocean")
+        process_batch()
+
+        def documents():
+            return {row.model: row.metadata for row in [*find("Logistics"), *find("Routes")]}
+
+        self.assertEqual(
+            documents(),
+            {
+                Customer: {"country_name": "Suriname", "region": "Caribbean"},
+                Article: {"region": "Caribbean", "length": 5},
+            },
+        )
+        # Stored values are shown, not searched.
+        self.assertEqual(find("Caribbean"), [])
+
+        Region.objects.filter(pk=caribbean.pk).update(name="West Indies")
+        process_batch()
+        self.assertEqual(documents()[Customer]["region"], "West Indies")
+        self.assertEqual(documents()[Article]["region"], "West Indies")
+
+        Country.objects.filter(pk=country.pk).update(region=americas)
+        process_batch()
+        self.assertEqual(documents()[Customer]["region"], "Americas")
+        self.assertEqual(documents()[Article]["region"], "Americas")
+
+        americas.delete()
+        process_batch()
+        self.assertEqual(documents()[Customer], {"country_name": "Suriname"})
+        self.assertEqual(documents()[Article], {"length": 5})
+
+        # Changes to rows no chain reads leave the documents alone.
+        document = SearchDocument.objects.get(content_type="catalog.customer")
+        Region.objects.create(name="Unrelated")
+        Country.objects.create(name="Elsewhere")
+        Region.objects.filter(name="West Indies").update(name="West Indies")
+        self.assertEqual(SearchDocument.objects.get(pk=document.pk).revision, document.revision)
+        self.assertEqual(document.object_id, str(customer.pk))
 
     def test_outbox_deduplicates_and_retries_and_hides_stale_content_after_transfer(self):
         article = Article.objects.create(owner=2, name="Secret reference", body="Sensitive data")

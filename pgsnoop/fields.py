@@ -26,3 +26,12 @@ class TextField:
 @dataclass(frozen=True, slots=True)
 class KeywordField(TextField):
     """A scalar identifier with its own exact and prefix matching score."""
+
+
+@dataclass(frozen=True, slots=True)
+class StoredField:
+    """A value returned with each result in ``metadata`` under the attribute's name, e.g. the
+    name of a related object to show next to the title. It is not searched; a null value
+    leaves the key out."""
+
+    source: str

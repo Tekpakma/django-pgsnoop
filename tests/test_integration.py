@@ -54,8 +54,8 @@ class TriggerMigrationPlanTests(SimpleTestCase):
         self.assertNotEqual(operations[0].signature, operations[1].signature)
         self.assertEqual([error.id for error in errors], ["pgsnoop.E005"])
         (migration,) = build_migrations(changes, related, loader=loader)
-        self.assertEqual(migration.name, "0004_search_triggers")
-        self.assertIn(("catalog", "0003_search_triggers"), migration.dependencies)
+        self.assertEqual(migration.name, "0006_search_triggers")
+        self.assertIn(("catalog", "0005_search_triggers"), migration.dependencies)
         self.assertIn(("pgsnoop", "0001_initial"), migration.dependencies)
 
 

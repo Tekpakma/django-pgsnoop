@@ -3,7 +3,7 @@ from typing import TYPE_CHECKING, ClassVar, Generic, Literal, TypeVar
 
 from django.db.models import Model, QuerySet
 
-from .fields import TextField
+from .fields import StoredField, TextField
 from .types import RenderedDocument, SearchContext, SearchOptions, SearchProvider, SearchResult
 
 if TYPE_CHECKING:
@@ -28,10 +28,18 @@ class SearchIndex(Generic[ModelT]):
 
     @classmethod
     def fields(cls) -> dict[str, TextField]:
-        fields: dict[str, TextField] = {}
+        return cls._declared(TextField)
+
+    @classmethod
+    def stored_fields(cls) -> dict[str, StoredField]:
+        return cls._declared(StoredField)
+
+    @classmethod
+    def _declared(cls, kind):
+        fields = {}
         for base in reversed(cls.__mro__):
             for name, value in vars(base).items():
-                if isinstance(value, TextField):
+                if isinstance(value, kind):
                     fields[name] = value
                 else:
                     fields.pop(name, None)
@@ -50,15 +58,21 @@ class SearchIndex(Generic[ModelT]):
         return self.scope_queryset(queryset, context)
 
     def render(self, instance: ModelT) -> RenderedDocument:
-        values: dict[str, str | None] = {}
-        for name, field in self.fields().items():
+        def resolve(source):
             value = instance
-            for part in field.source.split("__"):
+            for part in source.split("__"):
                 if value is None:
                     break
                 value = getattr(value, part)
-            values[name] = None if value is None else str(value)
-        return RenderedDocument(values)
+            return None if value is None else str(value)
+
+        values = {name: resolve(field.source) for name, field in self.fields().items()}
+        metadata = {
+            name: value
+            for name, field in self.stored_fields().items()
+            if (value := resolve(field.source)) is not None
+        }
+        return RenderedDocument(values, metadata)
 
 
 class SearchRegistry:

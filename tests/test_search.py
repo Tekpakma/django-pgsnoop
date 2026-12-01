@@ -8,7 +8,16 @@ from django.db.models.expressions import RawSQL
 from django.test import TestCase
 from django.test.utils import CaptureQueriesContext
 
-from pgsnoop import ProviderHit, SearchContext, SearchIndex, SearchOptions, TextField, Tier, search
+from pgsnoop import (
+    ProviderHit,
+    SearchContext,
+    SearchIndex,
+    SearchOptions,
+    StoredField,
+    TextField,
+    Tier,
+    search,
+)
 from pgsnoop.models import SearchDocument
 from pgsnoop.outbox import process_batch
 from pgsnoop.strategies import DEFAULT_STRATEGIES, FuzzyMatch, IdentifierMatch, Match
@@ -286,9 +295,20 @@ class SearchTests(TestCase):
         class UnsupportedColumn(SearchIndex[Customer]):
             title = TextField("country")
 
+        class MissingChain(SearchIndex[Customer]):
+            dependencies = ("country",)
+            title = TextField("name")
+            region = StoredField("country__region__name")
+
+        class TooDeep(SearchIndex[Customer]):
+            dependencies = ("country__region__a__b__c__d__e",)
+            title = TextField("name")
+
         for index, expected in [
             (MissingDependency(), "relational dependency"),
             (UnsupportedColumn(), "scalar database column"),
+            (MissingChain(), "relational dependency 'country__region'"),
+            (TooDeep(), "more than 6 foreign keys"),
         ]:
             with patch.dict(search.indexes, {Customer: index}):
                 messages = check_registrations(None)

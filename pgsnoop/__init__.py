@@ -1,4 +1,4 @@
-from .fields import KeywordField, TextField
+from .fields import KeywordField, StoredField, TextField
 from .registry import SearchIndex, SearchRegistry, search
 from .types import (
     ProviderHit,
@@ -20,6 +20,7 @@ __all__ = [
     "SearchProvider",
     "SearchRegistry",
     "SearchResult",
+    "StoredField",
     "TextField",
     "Tier",
     "search",
