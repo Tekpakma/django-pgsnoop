@@ -169,12 +169,8 @@ class SearchTests(TestCase):
         self.assertNotIn("instance", serialized)
         selects = [q["sql"] for q in captured if q["sql"].startswith("SELECT")]
         self.assertEqual(sum('FROM "pgsnoop_searchdocument"' in sql for sql in selects), 1)
-        self.assertEqual(
-            sum(sql.startswith('SELECT "catalog_customer"."id"') for sql in selects), 1
-        )
-        self.assertEqual(
-            sum(sql.startswith('SELECT "catalog_contract"."id"') for sql in selects), 1
-        )
+        self.assertEqual(sum('SELECT "catalog_customer"."id"' in sql for sql in selects), 1)
+        self.assertEqual(sum('SELECT "catalog_contract"."id"' in sql for sql in selects), 1)
         self.assertEqual(
             find("ZONE-B", models=[Customer], filters=filters, strategies=[DEFAULT_STRATEGIES[0]]),
             [],

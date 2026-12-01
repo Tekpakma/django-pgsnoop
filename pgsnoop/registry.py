@@ -36,6 +36,13 @@ class SearchIndex(Generic[ModelT]):
     ) -> QuerySet[ModelT]:
         return queryset.none()
 
+    async def ascope_queryset(
+        self, queryset: QuerySet[ModelT], context: SearchContext
+    ) -> QuerySet[ModelT]:
+        """Async search entry point for policies. Await any lookups, then return a lazy
+        queryset. The default calls scope_queryset(), which must not query the database."""
+        return self.scope_queryset(queryset, context)
+
     def render(self, instance: ModelT) -> RenderedDocument:
         values: dict[str, str | None] = {}
         for name, field in self.fields().items():
@@ -107,6 +114,47 @@ class SearchRegistry:
         from .engine import execute_deferred
 
         return execute_deferred(self, query, context, limit)
+
+    async def asearch(
+        self,
+        *,
+        query: str,
+        context: SearchContext,
+        models: Iterable[type[Model]] | None = None,
+        filters: Mapping[type[Model], QuerySet] | None = None,
+        limit: int = 20,
+        using: str | None = None,
+        options: SearchOptions | None = None,
+        strategies: Sequence["SearchStrategy"] | None = None,
+        include_providers: bool | None = None,
+        hydrate: bool = False,
+        embedding: Sequence[float] | None = None,
+    ) -> list[SearchResult]:
+        """Search on a native asyncio connection. Requires the `async` extra."""
+        from .aio import aexecute
+
+        return await aexecute(
+            self,
+            query,
+            context,
+            models=models,
+            filters=filters,
+            limit=limit,
+            using=using,
+            options=options,
+            strategies=strategies,
+            include_providers=include_providers,
+            hydrate=hydrate,
+            embedding=embedding,
+        )
+
+    async def asearch_deferred(
+        self, *, query: str, context: SearchContext, limit: int = 20
+    ) -> list[SearchResult]:
+        """Run deferred providers concurrently."""
+        from .aio import aexecute_deferred
+
+        return await aexecute_deferred(self, query, context, limit)
 
 
 search = SearchRegistry()

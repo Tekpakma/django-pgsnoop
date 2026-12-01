@@ -167,7 +167,22 @@ PGSNOOP_OPTIONS = {
 }
 ```
 
-Use a dedicated alias connected to the same primary database and schema as the source and index. Read replicas can lag permission revocations. Querysets supplied in `filters` must use the chosen alias. Per-call `using=` and `options=SearchOptions(...)` override the defaults. Search settings are transaction-local and honor a shorter connection statement timeout. Maintenance commands use `--database` to select the write connection.
+Use a dedicated alias connected to the same primary database and schema as the source and index. Read replicas can lag permission revocations. Querysets supplied in `filters` must use the chosen alias. Per-call `using=` and `options=SearchOptions(...)` override the defaults. Search settings are transaction-local and honor a shorter connection statement timeout. Outside a transaction, with Django’s default client-side parameter binding, each search statement carries its settings in the same message and runs as its own implicit transaction, so a selective search needs one round trip. Inside `atomic()` or with `server_side_binding`, search uses a transaction and restores the caller’s settings. Maintenance commands use `--database` to select the write connection.
+
+## Async search
+
+Install `pip install '.[async]'` and await the async variants from ASGI views or async GraphQL resolvers.
+
+```python
+results = await search.asearch(query="CP-1234", context=SearchContext(request=request))
+answers = await search.asearch_deferred(query="CP-1234", context=SearchContext(request=request))
+```
+
+Django’s async ORM still runs queries in a thread and has no async transactions. `asearch()` runs the same search plan on a psycopg `AsyncConnectionPool` instead, with no thread hop. The pool uses the connection settings of the search alias, including PgBouncer options, time zone, role, and isolation level. Each event loop gets its own pool. Configure it with `PGSNOOP_ASYNC_POOL`, which defaults to `{"min_size": 1, "max_size": 10}`, and call `await pgsnoop.aio.aclose()` at shutdown. Pooled connections are not health-checked on checkout. When one turns out to be closed, search discards the dead idle connections and retries once.
+
+Async search opens its own connections, so it reads committed data only and cannot see writes from an open Django transaction. Tests for it need `TransactionTestCase`. On Windows, psycopg requires a selector event loop.
+
+Policies and providers keep their synchronous interfaces. Override `async def ascope_queryset(queryset, context)` when a policy must await data before it returns its lazy queryset. The default calls `scope_queryset()`, which must not query the database in an async context. Providers can define `asearch(query, context, *, limit)` as a coroutine or an async generator. Async search runs a provider’s `search()` in a thread otherwise, and `asearch_deferred()` runs deferred providers concurrently. With `hydrate=True`, async search loads instances on the same async connection.
 
 ## Providers and semantic search
 

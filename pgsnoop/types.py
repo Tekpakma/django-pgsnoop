@@ -78,6 +78,13 @@ class ProviderHit:
 
 
 class SearchProvider(Protocol):
+    """A non-model result source.
+
+    Providers may also define ``asearch(query, context, *, limit)`` as a coroutine that
+    returns hits or as an async generator. Async searches use it when present and run
+    ``search()`` in a worker thread otherwise.
+    """
+
     key: str
     tier: int
     deferred: bool

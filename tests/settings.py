@@ -1,4 +1,10 @@
+import asyncio
 import os
+import sys
+
+if sys.platform == "win32":
+    # psycopg's async connections cannot use the default Proactor loop.
+    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 
 SECRET_KEY = "pgsnoop-integration-tests"
 INSTALLED_APPS = ["django.contrib.postgres", "pgsnoop", "tests.catalog"]

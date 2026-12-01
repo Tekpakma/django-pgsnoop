@@ -8,14 +8,17 @@ from uuid import uuid4
 from django.core.management import call_command
 from django.db import connection, connections, transaction
 from django.test import TransactionTestCase, override_settings
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
-from pgsnoop import search
+from pgsnoop import SearchOptions, Tier, search
 from pgsnoop.models import OutboxEvent, SearchDocument, SearchKeyword
 from pgsnoop.outbox import enqueue, process_batch
+from pgsnoop.strategies import DEFAULT_STRATEGIES
 from pgsnoop.trigger_sql import names
 
 from .catalog.models import Article, Contract, Country, Customer
+from .test_async import SlowMatch
 from .test_search import find
 
 
@@ -268,6 +271,35 @@ class SynchronizationTests(TransactionTestCase):
         finally:
             with connection.cursor() as cursor:
                 cursor.execute(f'ALTER TABLE catalog_contract ENABLE TRIGGER "{trigger}"')
+
+
+class AutocommitSearchTests(TransactionTestCase):
+    def test_each_statement_carries_its_settings_in_one_message(self):
+        Customer.objects.create(name="Visible", owner=1, business_id="CP-1234")
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT current_setting('statement_timeout'), current_setting('jit')")
+            before = cursor.fetchone()
+        options = SearchOptions(timeout_ms=500, jit=False, work_mem_kb=2048)
+        with CaptureQueriesContext(connection) as captured:
+            self.assertEqual(find("CP-1234", limit=1, options=options)[0].tier, Tier.IDENTIFIER)
+        # No BEGIN, separate set_config or COMMIT: one message per search statement.
+        self.assertEqual(len(captured), 1)
+        self.assertTrue(captured[0]["sql"].startswith("SELECT set_config("))
+        self.assertIn('FROM "pgsnoop_searchdocument"', captured[0]["sql"])
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT current_setting('statement_timeout'), current_setting('jit')")
+            self.assertEqual(cursor.fetchone(), before)
+
+    def test_timeout_in_the_same_message_cancels_and_keeps_completed_tiers(self):
+        customer = Customer.objects.create(name="Visible", owner=1, business_id="CP-1234")
+        hits = find(
+            "CP-1234",
+            strategies=[DEFAULT_STRATEGIES[0], SlowMatch()],
+            limit=2,
+            options=SearchOptions(timeout_ms=200, jit=False),
+        )
+        self.assertEqual([hit.object_id for hit in hits], [str(customer.pk)])
+        self.assertEqual(Customer.objects.count(), 1)
 
 
 class DedicatedAliasTests(TransactionTestCase):

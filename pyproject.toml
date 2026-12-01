@@ -12,8 +12,9 @@ license = "MIT"
 dependencies = ["Django>=5.2,<6.1", "psycopg>=3.1.12"]
 
 [project.optional-dependencies]
+async = ["psycopg-pool>=3.2"]
 vector = ["pgvector>=0.5"]
-test = ["psycopg[binary]>=3.1.12"]
+test = ["psycopg[binary]>=3.1.12", "psycopg-pool>=3.2"]
 
 [tool.setuptools.packages.find]
 include = ["pgsnoop*"]
