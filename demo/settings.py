@@ -7,7 +7,13 @@ SECRET_KEY = "local-pgsnoop-demo"
 DEBUG = True
 ALLOWED_HOSTS = ["localhost", "127.0.0.1"]
 ROOT_URLCONF = "demo.urls"
-INSTALLED_APPS = ["django.contrib.staticfiles", "pgsnoop", "tests.catalog", "demo"]
+INSTALLED_APPS = [
+    "django.contrib.postgres",
+    "django.contrib.staticfiles",
+    "pgsnoop",
+    "tests.catalog",
+    "demo",
+]
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 USE_TZ = True
 

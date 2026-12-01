@@ -1,7 +1,7 @@
 import os
 
 SECRET_KEY = "pgsnoop-integration-tests"
-INSTALLED_APPS = ["pgsnoop", "tests.catalog"]
+INSTALLED_APPS = ["django.contrib.postgres", "pgsnoop", "tests.catalog"]
 if os.environ.get("PGSNOOP_TEST_VECTOR") == "1":
     INSTALLED_APPS += ["pgsnoop.vector"]
 DATABASES = {

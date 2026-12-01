@@ -26,7 +26,7 @@ Select **Ask AI** at the bottom of the same list to see an answer and its search
 
 ## Quick start
 
-Requires Python 3.11+, Django 5.2 or 6.0, PostgreSQL 14+, and psycopg 3. Install from this checkout with `pip install .`. Add `"pgsnoop"` to `INSTALLED_APPS`.
+Requires Python 3.11+, Django 5.2 or 6.0, PostgreSQL 14+, and psycopg 3. Install from this checkout with `pip install .`. Add `"django.contrib.postgres"` and `"pgsnoop"` to `INSTALLED_APPS`.
 
 Create a `search_indexes.py` module in your Django app. pgsnoop discovers these modules at startup.
 
@@ -105,7 +105,9 @@ The default `synchronization = "trigger"` projects fields from scalar columns, i
 
 The document table has a B-tree title key, a GIN search vector, and a trigram GIN index. A companion keyword table indexes normalized identifiers independently and supports both equality and prefix scans with a single B-tree pattern index. Normalization uses PostgreSQL lowercasing. The title and keyword keys store up to 512 characters, queries accept up to 511, and each declared field contributes up to 4,096 characters to the vector. The trigram text contains the first 16,384 characters of the combined fields.
 
-Related-table triggers refresh roots that refer to the old or new related key. Writes to tables participating in these dependencies acquire the same exclusive transaction-level advisory lock. This serializes related writes and prevents a concurrent insert or repoint from missing a related update. These writes and maintenance use READ COMMITTED. Keep transactions short, and prefer direct fields or a different projection if this write contention is significant.
+Related-table triggers refresh roots that refer to the old or new related key. Writes to tables participating in these dependencies acquire the same exclusive transaction-level advisory lock. Updates acquire it only when the statement assigns a projected column, a foreign key in `dependencies`, or a key referenced by one. This serializes related writes and prevents a concurrent insert or repoint from missing a related update. These writes and maintenance use READ COMMITTED. Keep transactions short, and prefer direct fields or a different projection if this write contention is significant.
+
+Update triggers refresh only rows whose projected values changed, compared by their text representation. Writes to other columns, such as status or timestamp updates from `QuerySet.update()`, leave documents and keywords untouched. Keyword rows are updated by difference, so unchanged identifiers are not rewritten.
 
 For SQL indexes, use up to 32 fields on managed single-table models with integer, UUID, or bounded character primary keys. Forward dependencies require database constraints. Reverse or many-to-many paths, multi-table inheritance, direct writes to partitions, and trigger-disabled or `TRUNCATE` imports require explicit handling. Reconcile after an import, or rebuild if it may have changed existing documents. Trigger SQL resolves unqualified names using the database search path. Use the same trusted schema path for migrations, writes, reads, and maintenance.
 
@@ -152,7 +154,7 @@ When you change indexed fields or synchronization mode, bump `schema_version`. W
 
 ## Connection settings
 
-Search defaults to 20 results, with a configurable maximum of 100, a query length limit of 256 characters, and a 100 ms database query budget. Budget exhaustion can return partial results, and optional hydration can be incomplete. The budget limits PostgreSQL statements and later strategy execution. Connection setup, Python policy code, and inline provider work can add time.
+Search defaults to 20 results, with a configurable maximum of 100, a query length limit of 256 characters, and a 100 ms database query budget. Budget exhaustion can return partial results, and optional hydration can be incomplete. The budget limits PostgreSQL statements and later strategy execution. To save a round trip per tier, search re-arms the statement timeout only after a tenth of the budget, up to 10 ms, has passed, so a statement can exceed the budget by at most that amount. Connection setup, Python policy code, and inline provider work can add time.
 
 ```python
 PGSNOOP_SEARCH_ALIAS = "search"

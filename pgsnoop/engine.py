@@ -6,10 +6,11 @@ from math import isfinite
 from time import monotonic
 
 from django.conf import settings
+from django.core.exceptions import EmptyResultSet
 from django.db import OperationalError, connections, transaction
 from django.db.models import Case, IntegerField, Q, Subquery, Value, When
 
-from .authorization import authorized_documents, checked_queryset
+from .authorization import authorized_documents, checked_queryset, compiled_filter
 from .fields import MAX_FIELD_BOOST, KeywordField
 from .models import SearchDocument
 from .strategies import DEFAULT_STRATEGIES, IdentifierMatch
@@ -21,6 +22,10 @@ class _Budget:
         self.connection = connection
         self.options = options
         self.end = monotonic() + options.timeout_ms / 1000
+        # A statement can outlast the budget by the time since the timeout was last armed.
+        # Re-arming costs a round trip, so keep the armed timeout within this tolerance.
+        self.slack = min(options.timeout_ms / 10, 10) / 1000
+        self.armed_at = 0.0
         self.previous: dict[str, str] = {}
         self.nested = nested
         self.started = False
@@ -45,9 +50,13 @@ class _Budget:
             cursor.execute(f"SELECT {expressions}", params)
 
     def arm(self):
-        remaining = int((self.end - monotonic()) * 1000)
+        now = monotonic()
+        remaining = int((self.end - now) * 1000)
         if remaining <= 0:
             return False
+        if self.started and now - self.armed_at <= self.slack:
+            return True
+        self.armed_at = now
         changes = {"statement_timeout": str(remaining)}
         if not self.started:
             if self.options.work_mem_kb is not None:
@@ -218,6 +227,14 @@ def execute(
     search_query = SearchQueryInput(query, embedding)
     base_documents = SearchDocument.objects.using(using).all()
     documents = authorized_documents(base_documents, scopes, filters)
+    authorized = base_documents
+    if scopes:
+        try:
+            # Strategies receive the lazy queryset. The tier queries reuse the compiled
+            # policy SQL instead of rebuilding every model scope for each statement.
+            authorized = base_documents.filter(compiled_filter(documents))
+        except EmptyResultSet:
+            scopes = {}
     by_label = {model._meta.label_lower: (model, index) for model, (index, _) in scopes.items()}
     priorities = {model: index.priority for model, (index, _) in scopes.items()}
     priority = Case(
@@ -240,6 +257,7 @@ def execute(
         return []
 
     results = []
+    selected_before = None
     budget = _Budget(connection, options, nested=connection.in_atomic_block)
     atomic = transaction.atomic(using=using) if db_tiers else nullcontext()
     try:
@@ -248,6 +266,12 @@ def execute(
                 remaining = limit - len(results)
                 if remaining <= 0 or monotonic() >= budget.end:
                     break
+                if selected_before is not None and db_tiers[tier]:
+                    # Exclude earlier results only when another database tier runs.
+                    documents = documents.exclude(selected_before)
+                    authorized = authorized.exclude(selected_before)
+                    base_documents = base_documents.exclude(selected_before)
+                    selected_before = None
                 candidates = {}
                 for strategy in db_tiers[tier]:
                     match = strategy.match(search_query, documents, limit=remaining)
@@ -276,7 +300,7 @@ def execute(
                                 )
                             )
                     if len(rows) < remaining and budget.arm():
-                        rows = _matching_rows(match, documents, priority, remaining)
+                        rows = _matching_rows(match, authorized, priority, remaining)
                     hits = _results(rows, strategy, by_label)
                     for result in hits:
                         key = (result.model, result.object_id)
@@ -300,8 +324,9 @@ def execute(
                 for label, ids in selected_by_model.items():
                     exclude |= Q(content_type=label, object_id__in=ids)
                 if selected_by_model:
-                    documents = documents.exclude(exclude)
-                    base_documents = base_documents.exclude(exclude)
+                    selected_before = (
+                        exclude if selected_before is None else selected_before | exclude
+                    )
             if hydrate and results:
                 results = _hydrate(results, scopes, filters, using, budget)
             budget.set(budget.previous)

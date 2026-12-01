@@ -59,6 +59,27 @@ class SynchronizationTests(TransactionTestCase):
         self.assertFalse(SearchKeyword.objects.filter(value="id-1").exists())
         self.assertEqual(SearchDocument.objects.count(), 29)
 
+    def test_updates_outside_the_projection_leave_documents_and_keywords_alone(self):
+        customer = Customer.objects.create(
+            name="Stable", owner=1, business_id="KEY-A", alternate_id="KEY-B"
+        )
+        document = SearchDocument.objects.get(object_id=customer.pk)
+        keywords = dict(SearchKeyword.objects.values_list("value", "id"))
+        with transaction.atomic(), connection.cursor() as cursor:
+            Customer.objects.filter(pk=customer.pk).update(owner=2)
+            cursor.execute("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'")
+            self.assertEqual(cursor.fetchone()[0], 0)
+        Customer.objects.filter(pk=customer.pk).update(name="Stable")
+        self.assertEqual(SearchDocument.objects.get(pk=document.pk).revision, document.revision)
+        self.assertEqual(dict(SearchKeyword.objects.values_list("value", "id")), keywords)
+
+        Customer.objects.filter(pk=customer.pk).update(business_id="KEY-B", alternate_id="KEY-A")
+        self.assertEqual(
+            dict(SearchKeyword.objects.values_list("value", "boost")), {"key-a": 8, "key-b": 10}
+        )
+        Customer.objects.filter(pk=customer.pk).update(alternate_id="")
+        self.assertEqual(list(SearchKeyword.objects.values_list("value", flat=True)), ["key-b"])
+
     def test_rollback_covers_documents_keywords_and_outbox(self):
         with transaction.atomic():
             Customer.objects.create(name="Rolled back", owner=1, business_id="RB-123")

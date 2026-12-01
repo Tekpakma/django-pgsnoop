@@ -109,22 +109,48 @@ def sync_function(spec, connection):
         FROM {source} root {" ".join(joins)}
         WHERE root.{pk} = ANY (p_ids::{pk_type}[])
     """
-    keyword_sql = ""
+    keyword_sql = f"""
+        DELETE FROM {KEYWORD} keyword USING {DOCUMENT} indexed
+        WHERE keyword.document_id = indexed.id AND indexed.content_type = {label}
+          AND indexed.object_id = ANY (p_ids);
+    """
     if keywords:
+        # Apply only the difference so unchanged keywords leave no dead tuples behind.
         keyword_sql = f"""
-        INSERT INTO {KEYWORD} (document_id, value, boost)
-        SELECT indexed.id, tokens.value, max(tokens.boost)
-        FROM ({select_rows}) AS fields
-        JOIN {DOCUMENT} indexed ON indexed.content_type = {label}
-            AND indexed.object_id = fields.object_id
-        CROSS JOIN LATERAL (VALUES {", ".join(keywords)}) AS tokens(value, boost)
-        WHERE tokens.value <> ''
-        GROUP BY indexed.id, tokens.value;
+        WITH desired AS (
+            SELECT indexed.id AS document_id, tokens.value, max(tokens.boost) AS boost
+            FROM ({select_rows}) AS fields
+            JOIN {DOCUMENT} indexed ON indexed.content_type = {label}
+                AND indexed.object_id = fields.object_id
+            CROSS JOIN LATERAL (VALUES {", ".join(keywords)}) AS tokens(value, boost)
+            WHERE tokens.value <> ''
+            GROUP BY indexed.id, tokens.value
+        ), removed AS (
+            DELETE FROM {KEYWORD} keyword USING {DOCUMENT} indexed
+            WHERE keyword.document_id = indexed.id AND indexed.content_type = {label}
+              AND indexed.object_id = ANY (p_ids)
+              AND NOT EXISTS (
+                SELECT FROM desired
+                WHERE desired.document_id = keyword.document_id AND desired.value = keyword.value
+              )
+        )
+        INSERT INTO {KEYWORD} AS keyword (document_id, value, boost)
+        SELECT document_id, value, boost FROM desired
+        WHERE NOT EXISTS (
+            SELECT FROM {KEYWORD} current
+            WHERE current.document_id = desired.document_id AND current.value = desired.value
+              AND current.boost = desired.boost
+        )
+        ORDER BY document_id, value
+        ON CONFLICT (document_id, value) DO UPDATE SET boost = EXCLUDED.boost;
         """
     return f"""
     CREATE OR REPLACE FUNCTION {quote(names(model) + "_sync")}(p_ids text[]) RETURNS void
     LANGUAGE plpgsql AS $pgsnoop$
     BEGIN
+        IF cardinality(p_ids) = 0 THEN
+            RETURN;
+        END IF;
         DELETE FROM {DOCUMENT} indexed
         WHERE indexed.content_type = {label} AND indexed.object_id = ANY (p_ids)
           AND NOT EXISTS (
@@ -139,17 +165,48 @@ def sync_function(spec, connection):
         FROM ({select_rows}) AS fields
         ORDER BY object_id COLLATE "C"
         {document_update_sql()};
-        DELETE FROM {KEYWORD} keyword USING {DOCUMENT} indexed
-        WHERE keyword.document_id = indexed.id AND indexed.content_type = {label}
-          AND indexed.object_id = ANY (p_ids);
         {keyword_sql}
     END;
     $pgsnoop$;
     """
 
 
+def _text(alias, columns):
+    # Compare the text projection the index stores, byte for byte.
+    return ", ".join(f'{alias}.{quote(column)}::text COLLATE "C"' for column in columns)
+
+
+def _changed_keys(key, columns, outputs):
+    """Select outputs from updated rows whose key disappeared or whose columns changed."""
+    changed = f"({_text('old_row', columns)}) IS DISTINCT FROM ({_text('new_row', columns)})"
+    key = quote(key)
+    return [
+        f"SELECT {output.replace('{row}', this)} FROM {this}_rows {this}_row "
+        f"LEFT JOIN {other}_rows {other}_row ON {other}_row.{key} = {this}_row.{key} "
+        f"WHERE {other}_row.{key} IS NULL" + (f" OR {changed}" if columns else "")
+        for this, other in (("new", "old"), ("old", "new"))
+        for output in outputs
+    ]
+
+
+def _root_columns(spec):
+    """Columns of the root table that can change its own document."""
+    columns = [spec.model._meta.pk.column]
+    columns += [column.column for column in spec.columns if column.relation is None]
+    columns += [relation.column for relation in spec.relations.values()]
+    return list(dict.fromkeys(columns))
+
+
+def _related_columns(spec, references):
+    names = {name for name, relation in spec.relations.items() if relation in references}
+    columns = [reference.target_field.column for reference in references]
+    columns += [column.column for column in spec.columns if column.relation in names]
+    return list(dict.fromkeys(columns))
+
+
 def _events(spec, root, related):
     root_pk = quote(spec.model._meta.pk.column)
+    selective = spec.index.synchronization == "trigger"
     for event, rows in (
         ("insert", ("new_rows",)),
         ("update", ("old_rows", "new_rows")),
@@ -157,7 +214,26 @@ def _events(spec, root, related):
     ):
         for number, (source, references) in enumerate([(root, ())] + list(related.items())):
             dirty = []
-            if not references:
+            if event == "update" and selective and not references:
+                # Unchanged projections cannot change the document or its keywords.
+                dirty = _changed_keys(
+                    spec.model._meta.pk.column,
+                    [c for c in _root_columns(spec) if c != spec.model._meta.pk.column],
+                    [f"{{row}}_row.{root_pk}::text"],
+                )
+            elif event == "update" and selective:
+                related_pk = references[0].related_model._meta.pk.column
+                columns = _related_columns(spec, references)
+                for reference in references:
+                    column, target = quote(reference.column), quote(reference.target_field.column)
+                    keys = " UNION ALL ".join(
+                        _changed_keys(related_pk, columns, [f"{{row}}_row.{target}"])
+                    )
+                    dirty.append(
+                        f"SELECT root.{root_pk}::text FROM {root} root "
+                        f"JOIN ({keys}) AS changed(key) ON changed.key = root.{column}"
+                    )
+            elif not references:
                 dirty = [f"SELECT {root_pk}::text FROM {row}" for row in rows]
             else:
                 for reference in references:
@@ -173,6 +249,18 @@ def _events(spec, root, related):
                 else dirty[0].replace("SELECT ", "SELECT DISTINCT ", 1)
             )
             yield event, rows, number, source, ids
+
+
+def _guard_columns(spec, source, root, related):
+    """Columns whose update must serialize with related writes, or None for every update."""
+    if source == root:
+        if spec.index.synchronization == "trigger":
+            return _root_columns(spec)
+        # Python renderers can read any root column; only references to related rows race.
+        return [spec.model._meta.pk.column] + [r.column for r in spec.relations.values()]
+    if spec.index.synchronization == "trigger":
+        return _related_columns(spec, related[source])
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,8 +285,10 @@ def trigger_migration(model, index, *, using=DEFAULT_DB_ALIAS):
     if related:
         for number, source in enumerate((root, *related)):
             trigger = f"{prefix}_guard_{number}"
+            columns = _guard_columns(spec, source, root, related)
+            update = "UPDATE" if columns is None else f"UPDATE OF {', '.join(map(quote, columns))}"
             forward.append(
-                f"CREATE TRIGGER {quote(trigger)} BEFORE INSERT OR UPDATE OR DELETE ON {source} "
+                f"CREATE TRIGGER {quote(trigger)} BEFORE INSERT OR {update} OR DELETE ON {source} "
                 f"FOR EACH STATEMENT EXECUTE FUNCTION {LOCK_FUNCTION}();"
             )
             reverse.append(f"DROP TRIGGER IF EXISTS {quote(trigger)} ON {source};")

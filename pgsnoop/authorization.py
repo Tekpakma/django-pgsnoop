@@ -1,9 +1,43 @@
 from django.core.exceptions import ImproperlyConfigured
-from django.db.models import Case, Exists, OuterRef, Q, QuerySet, Subquery, Value, When
+from django.db.models import (
+    BooleanField,
+    Case,
+    Exists,
+    Expression,
+    OuterRef,
+    Q,
+    QuerySet,
+    Subquery,
+    Value,
+    When,
+)
 from django.db.models.functions import Cast
 from django.db.models.lookups import Exact, In
 
 from .models import OutboxEvent
+
+
+class CompiledFilter(Expression):
+    """A WHERE clause compiled once and reused by queries on the same base table alias."""
+
+    conditional = True
+    output_field = BooleanField()
+
+    def __init__(self, sql, params, alias):
+        super().__init__()
+        self.sql, self.params, self.alias = sql, tuple(params), alias
+
+    def as_sql(self, compiler, connection):
+        if compiler.query.base_table != self.alias:
+            raise ValueError("A compiled search filter cannot be used inside a subquery.")
+        return f"({self.sql})", self.params
+
+
+def compiled_filter(queryset):
+    """Compile a queryset's WHERE clause once. Raises EmptyResultSet if it cannot match."""
+    query = queryset.query
+    sql, params = query.get_compiler(queryset.db).compile(query.where)
+    return CompiledFilter(sql, params, query.base_table)
 
 
 def checked_queryset(queryset, model, using):
