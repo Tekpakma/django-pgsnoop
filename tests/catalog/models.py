@@ -21,6 +21,7 @@ class Contract(models.Model):
     owner = models.IntegerField(db_index=True)
     title = models.CharField(max_length=200)
     number = models.CharField(max_length=80)
+    address = models.GenericIPAddressField(null=True, blank=True)
 
 
 class Permission(models.Model):

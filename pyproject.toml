@@ -9,12 +9,13 @@ description = "Authorization-aware multi-model search for Django and PostgreSQL"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
-dependencies = ["Django>=5.2,<6.1", "psycopg>=3.1.12"]
+dependencies = ["Django>=5.2,<6.2", "psycopg>=3.1.12"]
 
 [project.optional-dependencies]
 async = ["psycopg-pool>=3.2"]
+strawberry = ["strawberry-graphql>=0.260"]
 vector = ["pgvector>=0.5"]
-test = ["psycopg[binary]>=3.1.12", "psycopg-pool>=3.2"]
+test = ["psycopg[binary]>=3.1.12", "psycopg-pool>=3.2", "strawberry-graphql>=0.260"]
 
 [tool.setuptools.packages.find]
 include = ["pgsnoop*"]

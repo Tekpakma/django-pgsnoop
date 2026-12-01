@@ -26,7 +26,7 @@ Select **Ask AI** at the bottom of the same list to see an answer and its search
 
 ## Quick start
 
-Requires Python 3.11+, Django 5.2 or 6.0, PostgreSQL 14+, and psycopg 3. Install from this checkout with `pip install .`. Add `"django.contrib.postgres"` and `"pgsnoop"` to `INSTALLED_APPS`.
+Requires Python 3.11+, Django 5.2 to 6.1, PostgreSQL 14+, and psycopg 3. Install from this checkout with `pip install .`. Add `"django.contrib.postgres"` and `"pgsnoop"` to `INSTALLED_APPS`.
 
 Create a `search_indexes.py` module in your Django app. pgsnoop discovers these modules at startup.
 
@@ -40,6 +40,7 @@ from .policies import CustomerAccessPolicy
 @search.register(Customer)
 class CustomerSearch(SearchIndex[Customer]):
     dependencies = ("country",)
+    url_pattern = "/customers/{object_id}"
 
     title = TextField("name", boost=5)
     business_id = KeywordField("business_id", boost=10)
@@ -52,20 +53,19 @@ class CustomerSearch(SearchIndex[Customer]):
         return CustomerAccessPolicy.scope_queryset(context.request, queryset)
 ```
 
-Generate and review a migration for the registration.
+Generate the synchronization migrations, review them, and apply them.
 
 ```sh
-python manage.py makemigrations customers --empty --name customer_search
-python manage.py pgsnoop_sql customers.Customer
-```
-
-Copy the emitted `migrations.RunSQL` operation into the new migration. Add dependencies on `("pgsnoop", "0001_initial")` and the migrations that create every referenced table and column. The base migration explicitly installs `pg_trgm`. The trigger migration contains frozen SQL and can be reversed independently of the current Python registration. [Django PostgreSQL migration operations](https://docs.djangoproject.com/en/5.2/ref/contrib/postgres/operations/)
-
-```sh
+python manage.py pgsnoop_makemigrations
 python manage.py migrate
-python manage.py check --deploy --tag database --database default
 python manage.py pgsnoop_rebuild customers.Customer
 ```
+
+`pgsnoop_makemigrations` writes one migration per app with frozen, reversible trigger SQL and dependencies on every table that SQL reads. Run it again after changing an index: it removes the previous frozen SQL and installs the new version, and it removes the triggers of unregistered indexes. Use `--check` in CI. `check --deploy` reports missing trigger migrations (`pgsnoop.E005`) and, with `--database`, missing, disabled, or out-of-date triggers in the database. `pgsnoop_sql app.Model` prints the SQL for review. The command renders PostgreSQL column types without connecting, so it also works with SQLite settings.
+
+pgsnoop’s own migrations and the generated trigger migrations run only on PostgreSQL. On other databases they record the model state and create nothing, so a project can keep a SQLite test configuration. Search itself requires PostgreSQL.
+
+Text, character, integer, UUID, boolean, decimal, and `GenericIPAddressField` columns can be indexed by SQL triggers. Addresses are indexed in their plain form, such as `10.0.0.1`, so identifier and prefix matching work for IP lookups. `url_pattern` or an overridden `url_for(object_id)` sets each result’s `url`.
 
 Search through the public registry.
 
@@ -183,6 +183,23 @@ Django’s async ORM still runs queries in a thread and has no async transaction
 Async search opens its own connections, so it reads committed data only and cannot see writes from an open Django transaction. Tests for it need `TransactionTestCase`. On Windows, psycopg requires a selector event loop.
 
 Policies and providers keep their synchronous interfaces. Override `async def ascope_queryset(queryset, context)` when a policy must await data before it returns its lazy queryset. The default calls `scope_queryset()`, which must not query the database in an async context. Providers can define `asearch(query, context, *, limit)` as a coroutine or an async generator. Async search runs a provider’s `search()` in a thread otherwise, and `asearch_deferred()` runs deferred providers concurrently. With `hydrate=True`, async search loads instances on the same async connection.
+
+### Strawberry GraphQL
+
+Install `pip install '.[async,strawberry]'` and add the fields to a query type.
+
+```python
+import strawberry
+from pgsnoop.contrib.strawberry import deferred_search_field, search_field
+
+
+@strawberry.type
+class Query:
+    search = search_field()
+    ask = deferred_search_field()
+```
+
+`search(query: String!, limit: Int = 20)` returns `SearchResult` objects with `objectId`, `title`, `description`, `group`, `tier`, `score`, `model`, `provider`, `url`, and JSON `metadata`. The default context passes the user to policies as `context.attributes["user"]`. A user that the view already resolved, for example from a DRF token, is used as is, and a lazy session user is loaded with `request.auser()`. Pass `context=` with an async function of `info` to add request-scoped facts, such as group memberships loaded once per request. Other keyword arguments, such as `models=` or `include_providers=`, go to `asearch()`.
 
 ## Providers and semantic search
 

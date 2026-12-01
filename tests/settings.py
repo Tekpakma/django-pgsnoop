@@ -21,6 +21,8 @@ DATABASES = {
     }
 }
 DATABASES["search"] = {**DATABASES["default"], "TEST": {"MIRROR": "default"}}
+# Migrations must apply on other databases without creating PostgreSQL-only schema.
+DATABASES["sqlite"] = {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 USE_TZ = True
 PGSNOOP_OPTIONS = {"timeout_ms": 2000, "jit": False}

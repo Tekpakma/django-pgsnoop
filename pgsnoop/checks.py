@@ -20,6 +20,26 @@ def check_registrations(app_configs, **kwargs):
     return errors
 
 
+@register(Tags.models, deploy=True)
+def check_trigger_migrations(app_configs, **kwargs):
+    from .migration_plan import pending_changes
+
+    try:
+        changes, _ = pending_changes()
+    except (ValueError, FieldDoesNotExist, TypeError):
+        return []  # check_registrations reports invalid indexes.
+    if not changes:
+        return []
+    return [
+        Error(
+            "Search trigger migrations are missing or out of date for: "
+            + ", ".join(sorted(changes)),
+            hint="Run manage.py pgsnoop_makemigrations.",
+            id="pgsnoop.E005",
+        )
+    ]
+
+
 @register(Tags.database, deploy=True)
 def check_database(app_configs, **kwargs):
     errors = []

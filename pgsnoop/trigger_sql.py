@@ -34,6 +34,15 @@ def names(model):
     return "pgsn_" + sha256(model._meta.label_lower.encode()).hexdigest()[:20]
 
 
+def _postgresql_types(connection):
+    """Render column types for PostgreSQL without connecting, e.g. from SQLite settings."""
+    if connection.vendor == "postgresql":
+        return connection
+    from django.db.backends.postgresql.base import DatabaseWrapper
+
+    return DatabaseWrapper({**connection.settings_dict, "OPTIONS": {}}, alias=connection.alias)
+
+
 def enqueue_sql(label, ids):
     return f"""
         INSERT INTO {OUTBOX} AS queued
@@ -97,7 +106,9 @@ def sync_function(spec, connection):
     for number, column in enumerate(spec.columns):
         source_alias = aliases.get(column.relation, "root")
         alias = f"field_{number}"
-        projections.append(f"coalesce({source_alias}.{quote(column.column)}::text, '') AS {alias}")
+        value = f"{source_alias}.{quote(column.column)}"
+        value = f"host({value})" if column.address else f"{value}::text"
+        projections.append(f"coalesce({value}, '') AS {alias}")
         fields[column.name] = alias
         weights.append((alias, column.field.weight))
         if isinstance(column.field, KeywordField):
@@ -273,9 +284,7 @@ class TriggerMigration:
 
 def trigger_migration(model, index, *, using=DEFAULT_DB_ALIAS):
     spec = definition(model, index)
-    connection = connections[using]
-    if connection.vendor != "postgresql":
-        raise ValueError("Trigger migrations require PostgreSQL.")
+    connection = _postgresql_types(connections[using])
     prefix = names(model)
     root = table(model._meta.db_table)
     related = {}

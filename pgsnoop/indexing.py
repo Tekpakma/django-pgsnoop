@@ -14,6 +14,8 @@ class Column:
     name: str
     column: str
     relation: str | None = None
+    # inet columns render as the bare address, matching str() of the Python value.
+    address: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,8 +91,9 @@ def definition(model: type[models.Model], index: SearchIndex) -> Definition:
         source = opts_for_field.pk if path[-1] == "pk" else opts_for_field.get_field(path[-1])
         if not source.concrete or (source.is_relation and path[-1] != source.attname):
             raise ValueError(f"{field.source!r} must resolve to a scalar database column.")
+        target = source.target_field if source.is_relation else source
         if source.generated or not isinstance(
-            source.target_field if source.is_relation else source,
+            target,
             (
                 models.CharField,
                 models.TextField,
@@ -98,10 +101,12 @@ def definition(model: type[models.Model], index: SearchIndex) -> Definition:
                 models.UUIDField,
                 models.BooleanField,
                 models.DecimalField,
+                models.GenericIPAddressField,
             ),
         ):
             raise ValueError(
                 f"{field.source!r} has no supported SQL text representation. Use an outbox."
             )
-        columns.append(Column(field, name, source.column, relation_name))
+        address = isinstance(target, models.GenericIPAddressField)
+        columns.append(Column(field, name, source.column, relation_name, address))
     return Definition(model, index, tuple(columns), relations)

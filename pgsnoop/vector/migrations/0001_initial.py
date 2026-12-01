@@ -6,6 +6,8 @@ import pgvector.django.vector
 from django.db import migrations, models
 from pgvector.django import VectorExtension
 
+from pgsnoop.operations import PostgreSQLOnly
+
 
 class Migration(migrations.Migration):
     initial = True
@@ -15,38 +17,42 @@ class Migration(migrations.Migration):
     ]
 
     operations = [
-        VectorExtension(),
-        migrations.CreateModel(
-            name="SearchEmbedding",
-            fields=[
-                (
-                    "document",
-                    models.OneToOneField(
-                        db_constraint=False,
-                        on_delete=django.db.models.deletion.CASCADE,
-                        primary_key=True,
-                        serialize=False,
-                        to="pgsnoop.searchdocument",
-                    ),
+        PostgreSQLOnly(
+            [
+                VectorExtension(),
+                migrations.CreateModel(
+                    name="SearchEmbedding",
+                    fields=[
+                        (
+                            "document",
+                            models.OneToOneField(
+                                db_constraint=False,
+                                on_delete=django.db.models.deletion.CASCADE,
+                                primary_key=True,
+                                serialize=False,
+                                to="pgsnoop.searchdocument",
+                            ),
+                        ),
+                        ("document_revision", models.PositiveBigIntegerField()),
+                        ("embedding", pgvector.django.vector.VectorField(dimensions=384)),
+                    ],
+                    options={
+                        "indexes": [
+                            pgvector.django.indexes.HnswIndex(
+                                ef_construction=64,
+                                fields=["embedding"],
+                                m=16,
+                                name="pgsnoop_embedding_hnsw",
+                                opclasses=["vector_cosine_ops"],
+                            )
+                        ],
+                    },
                 ),
-                ("document_revision", models.PositiveBigIntegerField()),
-                ("embedding", pgvector.django.vector.VectorField(dimensions=384)),
-            ],
-            options={
-                "indexes": [
-                    pgvector.django.indexes.HnswIndex(
-                        ef_construction=64,
-                        fields=["embedding"],
-                        m=16,
-                        name="pgsnoop_embedding_hnsw",
-                        opclasses=["vector_cosine_ops"],
-                    )
-                ],
-            },
-        ),
-        migrations.RunSQL(
-            "ALTER TABLE pgsnoop_vector_searchembedding ADD CONSTRAINT pgsnoop_embedding_document_fk "
-            "FOREIGN KEY (document_id) REFERENCES pgsnoop_searchdocument (id) ON DELETE CASCADE;",
-            "ALTER TABLE pgsnoop_vector_searchembedding DROP CONSTRAINT pgsnoop_embedding_document_fk;",
+                migrations.RunSQL(
+                    "ALTER TABLE pgsnoop_vector_searchembedding ADD CONSTRAINT pgsnoop_embedding_document_fk "
+                    "FOREIGN KEY (document_id) REFERENCES pgsnoop_searchdocument (id) ON DELETE CASCADE;",
+                    "ALTER TABLE pgsnoop_vector_searchembedding DROP CONSTRAINT pgsnoop_embedding_document_fk;",
+                ),
+            ]
         ),
     ]

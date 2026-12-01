@@ -1,0 +1,104 @@
+"""Strawberry GraphQL fields for search.
+
+    import strawberry
+    from pgsnoop.contrib.strawberry import deferred_search_field, search_field
+
+    @strawberry.type
+    class Query:
+        search = search_field()
+        ask = deferred_search_field()
+
+Both fields are async and run on pgsnoop's native async connections. The default context
+loads the user with ``request.auser()``, which is safe in async code, and passes it to
+policies as ``context.attributes["user"]``.
+"""
+
+from collections.abc import Awaitable, Callable, Iterable
+from typing import Any
+
+import strawberry
+from django.db.models import Model
+from django.utils.functional import SimpleLazyObject, empty
+from strawberry.scalars import JSON
+
+from ..registry import SearchRegistry, search
+from ..types import SearchContext, SearchResult
+
+
+@strawberry.type(name="SearchResult", description="A search hit visible to the current user.")
+class SearchHit:
+    object_id: str
+    title: str
+    description: str
+    group: str
+    tier: int
+    score: float
+    model: str | None
+    provider: str | None
+    url: str | None
+    metadata: JSON
+
+    @classmethod
+    def from_result(cls, result: SearchResult) -> "SearchHit":
+        return cls(**result.as_dict())
+
+
+def _request(info):
+    context = info.context
+    request = getattr(context, "request", None)
+    if request is None and isinstance(context, dict):
+        request = context.get("request")
+    return request
+
+
+async def request_context(info: strawberry.Info) -> SearchContext:
+    """Build a SearchContext from the GraphQL request with the authenticated user loaded.
+
+    A user that a view or middleware already resolved, for example from a DRF token, is
+    used as is. A lazy session user is loaded with ``request.auser()``.
+    """
+    request = _request(info)
+    user = getattr(request, "user", None)
+    if isinstance(user, SimpleLazyObject) and user._wrapped is empty or user is None:
+        auser = getattr(request, "auser", None)
+        user = await auser() if auser is not None else None
+    return SearchContext(request=request, attributes={"user": user})
+
+
+ContextFactory = Callable[[strawberry.Info], Awaitable[SearchContext]]
+
+
+def search_field(
+    *,
+    registry: SearchRegistry = search,
+    models: Iterable[type[Model]] | None = None,
+    context: ContextFactory = request_context,
+    description: str = "Search everything the current user may see.",
+    **options: Any,
+):
+    """Return an async field with `query` and `limit` arguments. Extra keyword arguments
+    such as `hydrate=False` or `include_providers=True` are passed to asearch()."""
+    selected = None if models is None else tuple(models)
+
+    async def resolve(info: strawberry.Info, query: str, limit: int = 20) -> list[SearchHit]:
+        results = await registry.asearch(
+            query=query, context=await context(info), models=selected, limit=limit, **options
+        )
+        return [SearchHit.from_result(result) for result in results]
+
+    return strawberry.field(resolver=resolve, description=description)
+
+
+def deferred_search_field(
+    *,
+    registry: SearchRegistry = search,
+    context: ContextFactory = request_context,
+    description: str = "Ask the deferred providers, such as AI answers.",
+):
+    async def resolve(info: strawberry.Info, query: str, limit: int = 5) -> list[SearchHit]:
+        results = await registry.asearch_deferred(
+            query=query, context=await context(info), limit=limit
+        )
+        return [SearchHit.from_result(result) for result in results]
+
+    return strawberry.field(resolver=resolve, description=description)

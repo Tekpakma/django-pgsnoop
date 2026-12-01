@@ -7,141 +7,150 @@ import django.db.models.functions.text
 from django.contrib.postgres.operations import TrigramExtension
 from django.db import migrations, models
 
+from pgsnoop.operations import PostgreSQLOnly
+
 
 class Migration(migrations.Migration):
     initial = True
 
     dependencies = []
 
+    # Other databases record the model state only, so projects can keep SQLite test runs.
     operations = [
-        TrigramExtension(),
-        migrations.CreateModel(
-            name="OutboxEvent",
-            fields=[
-                (
-                    "id",
-                    models.BigAutoField(
-                        auto_created=True,
-                        primary_key=True,
-                        serialize=False,
-                        verbose_name="ID",
-                    ),
-                ),
-                ("content_type", models.CharField(db_collation="C", max_length=255)),
-                ("object_id", models.CharField(db_collation="C", max_length=255)),
-                ("revision", models.PositiveBigIntegerField(default=1)),
-                ("attempts", models.PositiveIntegerField(default=0)),
-                ("available_at", models.DateTimeField()),
-                ("last_error", models.CharField(default="", max_length=128)),
-            ],
-            options={
-                "indexes": [models.Index(fields=["available_at", "id"], name="pgsnoop_event_due")],
-                "constraints": [
-                    models.UniqueConstraint(
-                        fields=("content_type", "object_id"), name="pgsnoop_event_uq"
-                    )
-                ],
-            },
-        ),
-        migrations.CreateModel(
-            name="SearchDocument",
-            fields=[
-                (
-                    "id",
-                    models.BigAutoField(
-                        auto_created=True,
-                        primary_key=True,
-                        serialize=False,
-                        verbose_name="ID",
-                    ),
-                ),
-                ("content_type", models.CharField(db_collation="C", max_length=255)),
-                ("object_id", models.CharField(db_collation="C", max_length=255)),
-                ("title", models.TextField()),
-                (
-                    "title_key",
-                    models.GeneratedField(
-                        db_persist=True,
-                        expression=django.db.models.functions.text.Left(
-                            django.db.models.functions.text.Lower("title"), 512
+        PostgreSQLOnly(
+            [
+                TrigramExtension(),
+                migrations.CreateModel(
+                    name="OutboxEvent",
+                    fields=[
+                        (
+                            "id",
+                            models.BigAutoField(
+                                auto_created=True,
+                                primary_key=True,
+                                serialize=False,
+                                verbose_name="ID",
+                            ),
                         ),
-                        output_field=models.TextField(db_collation="C"),
-                    ),
+                        ("content_type", models.CharField(db_collation="C", max_length=255)),
+                        ("object_id", models.CharField(db_collation="C", max_length=255)),
+                        ("revision", models.PositiveBigIntegerField(default=1)),
+                        ("attempts", models.PositiveIntegerField(default=0)),
+                        ("available_at", models.DateTimeField()),
+                        ("last_error", models.CharField(default="", max_length=128)),
+                    ],
+                    options={
+                        "indexes": [
+                            models.Index(fields=["available_at", "id"], name="pgsnoop_event_due")
+                        ],
+                        "constraints": [
+                            models.UniqueConstraint(
+                                fields=("content_type", "object_id"), name="pgsnoop_event_uq"
+                            )
+                        ],
+                    },
                 ),
-                ("description", models.TextField(default="")),
-                ("searchable_text", models.TextField()),
-                ("vector", django.contrib.postgres.search.SearchVectorField()),
-                ("metadata", models.JSONField(default=dict)),
-                ("schema_version", models.PositiveIntegerField()),
-                ("revision", models.PositiveBigIntegerField(default=1)),
-            ],
-            options={
-                "indexes": [
-                    models.Index(
-                        fields=["title_key"],
-                        opclasses=["text_pattern_ops"],
-                        name="pgsnoop_title_pat",
-                    ),
-                    django.contrib.postgres.indexes.GinIndex(
-                        fields=["vector"], name="pgsnoop_vector_gin"
-                    ),
-                    django.contrib.postgres.indexes.GinIndex(
-                        fields=["searchable_text"],
-                        name="pgsnoop_text_trgm",
-                        opclasses=["gin_trgm_ops"],
-                    ),
-                ],
-                "constraints": [
-                    models.UniqueConstraint(
-                        fields=("content_type", "object_id"), name="pgsnoop_object_uq"
-                    )
-                ],
-            },
-        ),
-        migrations.CreateModel(
-            name="SearchKeyword",
-            fields=[
-                (
-                    "id",
-                    models.BigAutoField(
-                        auto_created=True,
-                        primary_key=True,
-                        serialize=False,
-                        verbose_name="ID",
-                    ),
+                migrations.CreateModel(
+                    name="SearchDocument",
+                    fields=[
+                        (
+                            "id",
+                            models.BigAutoField(
+                                auto_created=True,
+                                primary_key=True,
+                                serialize=False,
+                                verbose_name="ID",
+                            ),
+                        ),
+                        ("content_type", models.CharField(db_collation="C", max_length=255)),
+                        ("object_id", models.CharField(db_collation="C", max_length=255)),
+                        ("title", models.TextField()),
+                        (
+                            "title_key",
+                            models.GeneratedField(
+                                db_persist=True,
+                                expression=django.db.models.functions.text.Left(
+                                    django.db.models.functions.text.Lower("title"), 512
+                                ),
+                                output_field=models.TextField(db_collation="C"),
+                            ),
+                        ),
+                        ("description", models.TextField(default="")),
+                        ("searchable_text", models.TextField()),
+                        ("vector", django.contrib.postgres.search.SearchVectorField()),
+                        ("metadata", models.JSONField(default=dict)),
+                        ("schema_version", models.PositiveIntegerField()),
+                        ("revision", models.PositiveBigIntegerField(default=1)),
+                    ],
+                    options={
+                        "indexes": [
+                            models.Index(
+                                fields=["title_key"],
+                                opclasses=["text_pattern_ops"],
+                                name="pgsnoop_title_pat",
+                            ),
+                            django.contrib.postgres.indexes.GinIndex(
+                                fields=["vector"], name="pgsnoop_vector_gin"
+                            ),
+                            django.contrib.postgres.indexes.GinIndex(
+                                fields=["searchable_text"],
+                                name="pgsnoop_text_trgm",
+                                opclasses=["gin_trgm_ops"],
+                            ),
+                        ],
+                        "constraints": [
+                            models.UniqueConstraint(
+                                fields=("content_type", "object_id"), name="pgsnoop_object_uq"
+                            )
+                        ],
+                    },
                 ),
-                ("value", models.TextField(db_collation="C")),
-                ("boost", models.PositiveSmallIntegerField()),
-                (
-                    "document",
-                    models.ForeignKey(
-                        db_constraint=False,
-                        db_index=False,
-                        on_delete=django.db.models.deletion.CASCADE,
-                        to="pgsnoop.searchdocument",
-                    ),
+                migrations.CreateModel(
+                    name="SearchKeyword",
+                    fields=[
+                        (
+                            "id",
+                            models.BigAutoField(
+                                auto_created=True,
+                                primary_key=True,
+                                serialize=False,
+                                verbose_name="ID",
+                            ),
+                        ),
+                        ("value", models.TextField(db_collation="C")),
+                        ("boost", models.PositiveSmallIntegerField()),
+                        (
+                            "document",
+                            models.ForeignKey(
+                                db_constraint=False,
+                                db_index=False,
+                                on_delete=django.db.models.deletion.CASCADE,
+                                to="pgsnoop.searchdocument",
+                            ),
+                        ),
+                    ],
+                    options={
+                        "indexes": [
+                            models.Index(
+                                fields=["value"],
+                                opclasses=["text_pattern_ops"],
+                                name="pgsnoop_keyword_pat",
+                            )
+                        ],
+                        "constraints": [
+                            models.UniqueConstraint(
+                                fields=("document", "value"), name="pgsnoop_keyword_uq"
+                            )
+                        ],
+                    },
                 ),
-            ],
-            options={
-                "indexes": [
-                    models.Index(
-                        fields=["value"],
-                        opclasses=["text_pattern_ops"],
-                        name="pgsnoop_keyword_pat",
-                    )
-                ],
-                "constraints": [
-                    models.UniqueConstraint(fields=("document", "value"), name="pgsnoop_keyword_uq")
-                ],
-            },
-        ),
-        migrations.RunSQL(
-            "ALTER TABLE pgsnoop_searchkeyword ADD CONSTRAINT pgsnoop_keyword_document_fk "
-            "FOREIGN KEY (document_id) REFERENCES pgsnoop_searchdocument (id) ON DELETE CASCADE;",
-            "ALTER TABLE pgsnoop_searchkeyword DROP CONSTRAINT pgsnoop_keyword_document_fk;",
-        ),
-        migrations.RunSQL(
-            """
+                migrations.RunSQL(
+                    "ALTER TABLE pgsnoop_searchkeyword ADD CONSTRAINT pgsnoop_keyword_document_fk "
+                    "FOREIGN KEY (document_id) REFERENCES pgsnoop_searchdocument (id) ON DELETE CASCADE;",
+                    "ALTER TABLE pgsnoop_searchkeyword DROP CONSTRAINT pgsnoop_keyword_document_fk;",
+                ),
+                migrations.RunSQL(
+                    """
             CREATE FUNCTION pgsnoop_lock_relations() RETURNS trigger
             LANGUAGE plpgsql AS $pgsnoop$
             BEGIN
@@ -153,6 +162,8 @@ class Migration(migrations.Migration):
             END;
             $pgsnoop$;
             """,
-            "DROP FUNCTION pgsnoop_lock_relations();",
+                    "DROP FUNCTION pgsnoop_lock_relations();",
+                ),
+            ]
         ),
     ]

@@ -25,7 +25,9 @@ class CustomerIndex(SearchIndex[Customer]):
 class ContractIndex(SearchIndex[Contract]):
     title = TextField("title", boost=5)
     number = KeywordField("number")
+    address = KeywordField("address", boost=9)
     priority = 1
+    url_pattern = "/contracts/{object_id}"
 
     def scope_queryset(self, queryset, context):
         return queryset.filter(owner=context.attributes.get("principal"))

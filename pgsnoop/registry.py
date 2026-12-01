@@ -19,6 +19,12 @@ class SearchIndex(Generic[ModelT]):
     schema_version: ClassVar[int] = 1
     priority: ClassVar[int] = 0
     group: ClassVar[str | None] = None
+    # For example "/servers/{object_id}". Override url_for() for anything else.
+    url_pattern: ClassVar[str | None] = None
+
+    def url_for(self, object_id: str) -> str | None:
+        """Return the link shown for a result of this index."""
+        return None if self.url_pattern is None else self.url_pattern.format(object_id=object_id)
 
     @classmethod
     def fields(cls) -> dict[str, TextField]:

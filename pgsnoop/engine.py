@@ -210,6 +210,7 @@ def _results(rows, strategy, indexes):
             tier=strategy.tier,
             score=row["_score"],
             group=index.group or row["content_type"],
+            url=index.url_for(row["object_id"]),
         )
         hits.append(result)
     return hits
