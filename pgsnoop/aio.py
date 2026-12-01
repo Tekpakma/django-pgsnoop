@@ -27,6 +27,7 @@ from .engine import (
     deferred_providers,
     prepare,
     rank_deferred,
+    run_plan,
 )
 from .statements import Statement
 
@@ -190,6 +191,9 @@ async def aexecute(registry, query, context, *, models, filters, hydrate=False, 
     if not plan.uses_database:
         await _drive(plan, None)
         return plan.results
+    if getattr(settings, "PGSNOOP_ASYNC_MODE", "native") == "thread":
+        # Django's connection in its worker thread, which sees the caller's open transaction.
+        return await sync_to_async(run_plan)(plan)
     pool = await _pool(using)
     combined = client_side_binding(connections[using].settings_dict)
     retried = False

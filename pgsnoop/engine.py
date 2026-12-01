@@ -496,6 +496,14 @@ def execute(
     )
     if plan.empty:
         return []
+    return run_plan(plan)
+
+
+def run_plan(plan):
+    """Run a plan on Django's connection for the plan's alias and return its results."""
+    using = plan.using
+    connection = connections[using]
+    plan.nested = connection.in_atomic_block
     # Outside the caller's transaction, each statement carries its settings in one message.
     combined = (
         plan.uses_database
