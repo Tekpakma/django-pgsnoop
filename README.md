@@ -88,6 +88,8 @@ payload = {"results": [result.as_dict() for result in results]}
 
 `models` limits the search to the selected registrations. `filters` intersects model querysets with the existing access policy. With `hydrate=True`, search fetches instances in one query per represented model and applies the policy and filter again. `as_dict()` serializes the public result fields without walking the instance.
 
+`search.lookup(references=[("customers.customer", 42), (Contract, contract_id)], context=...)` and `await search.alookup(...)` return indexed objects by reference, in the given order, with their current title and metadata, for example to show a user's saved favourites. They apply the same access policies and leave out references the user may no longer see or whose objects were deleted. Up to 200 references per call.
+
 ## Authorization and ranking
 
 `scope_queryset()` defaults to an empty queryset. Return a lazy queryset for the registered model on the supplied alias. Search compiles it into an SQL existence or membership predicate. Access changes take effect on subsequent searches without rewriting documents. Search uses the current statement snapshot on the primary and can see the caller’s writes when it uses the same connection. Separate connections see committed writes.

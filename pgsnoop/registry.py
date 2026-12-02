@@ -176,5 +176,29 @@ class SearchRegistry:
 
         return await aexecute_deferred(self, query, context, limit)
 
+    def lookup(
+        self,
+        *,
+        references: Iterable[tuple[type[Model] | str, object]],
+        context: SearchContext,
+        using: str | None = None,
+    ) -> list[SearchResult]:
+        """Return indexed objects by (model or "app.model" label, object ID), in the given order,
+        with their current title and metadata. Objects the context may not see are left out."""
+        from .lookup import lookup
+
+        return lookup(self, references, context, using)
+
+    async def alookup(
+        self,
+        *,
+        references: Iterable[tuple[type[Model] | str, object]],
+        context: SearchContext,
+        using: str | None = None,
+    ) -> list[SearchResult]:
+        from .lookup import alookup
+
+        return await alookup(self, references, context, using)
+
 
 search = SearchRegistry()

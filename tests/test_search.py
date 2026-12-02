@@ -286,6 +286,40 @@ class SearchTests(TestCase):
                 cursor.execute("SELECT current_setting('jit'), current_setting('work_mem')")
                 self.assertEqual(cursor.fetchone(), before)
 
+    def test_lookup_returns_visible_references_in_order_with_current_data(self):
+        mine = self.customer("Saved Logistics", "SAVED-1")
+        hidden = self.customer("Saved secret", "SAVED-2", owner=8)
+        contract = Contract.objects.create(title="Saved contract", owner=1, number="S-1")
+        gone = self.customer("Saved and deleted", "SAVED-3")
+        gone_id = gone.pk
+        gone.delete()
+        references = [
+            ("catalog.contract", contract.pk),
+            (Customer, hidden.pk),
+            ("catalog.customer", mine.pk),
+            ("catalog.customer", gone_id),
+            ("catalog.unknown", 1),
+            ("catalog.customer", mine.pk),
+        ]
+        rows = search.lookup(references=references, context=CONTEXT)
+        self.assertEqual(
+            [(row.model, row.object_id) for row in rows],
+            [(Contract, str(contract.pk)), (Customer, str(mine.pk))],
+        )
+        self.assertEqual(
+            (rows[0].group, rows[0].url), ("catalog.contract", f"/contracts/{contract.pk}")
+        )
+        Customer.objects.filter(pk=mine.pk).update(name="Renamed Logistics")
+        self.assertEqual(
+            search.lookup(references=[(Customer, mine.pk)], context=CONTEXT)[0].title,
+            "Renamed Logistics",
+        )
+        Permission.objects.create(customer=hidden, principal=1)
+        self.assertEqual(len(search.lookup(references=references, context=CONTEXT)), 3)
+        self.assertEqual(search.lookup(references=[], context=CONTEXT), [])
+        with self.assertRaises(ValueError):
+            search.lookup(references=[(Customer, n) for n in range(201)], context=CONTEXT)
+
     def test_registration_checks_report_missing_dependencies_and_invalid_columns(self):
         from pgsnoop.checks import check_registrations
 

@@ -83,6 +83,14 @@ class AsyncSearchTests(TransactionTestCase):
 
         return await sync_to_async(search.search)(context=CONTEXT, **arguments)
 
+    async def test_lookup_applies_the_async_policy(self):
+        references = [(Customer, self.hidden.pk), ("catalog.customer", self.exact.pk)]
+        rows = await search.alookup(references=references, context=CONTEXT)
+        self.assertEqual([row.object_id for row in rows], [str(self.exact.pk)])
+        await Permission.objects.acreate(customer=self.hidden, principal=1)
+        rows = await search.alookup(references=references, context=CONTEXT)
+        self.assertEqual([row.title for row in rows], ["Nordwind secret", "Northern Shipping"])
+
     @closing_pools
     async def test_hydrates_instances_natively_and_sees_permission_changes(self):
         rows = await search.asearch(
