@@ -26,7 +26,7 @@ Select **Ask AI** at the bottom of the same list to see an answer and its search
 
 ## Quick start
 
-Requires Python 3.11+, Django 5.2 to 6.1, PostgreSQL 14+, and psycopg 3. Install from this checkout with `pip install .`. Add `"django.contrib.postgres"` and `"pgsnoop"` to `INSTALLED_APPS`.
+Requires Python 3.11+, Django 5.2 to 6.1, PostgreSQL 14+ (15+ with Django 6), and psycopg 3. Install `django-pgsnoop`, with extras such as `django-pgsnoop[async,strawberry]`, from your package index, or `pip install .` from this checkout. Add `"django.contrib.postgres"` and `"pgsnoop"` to `INSTALLED_APPS`.
 
 Create a `search_indexes.py` module in your Django app. pgsnoop discovers these modules at startup.
 

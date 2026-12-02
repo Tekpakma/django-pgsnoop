@@ -1,0 +1,101 @@
+# Runs on the mirror in saphybridcloud/cosmos-packages/django-pgsnoop. Pushing a tag v<version>
+# publishes the package to Artifactory.
+stages:
+  - test
+  - build
+  - publish
+
+workflow:
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH
+
+variables:
+  UV_VERSION: "0.11.28"
+  UV_LINK_MODE: copy
+  UV_CACHE_DIR: .uv-cache
+  # PyPI repository of cosmos-packages in Artifactory (upload URL, without /simple).
+  ARTIFACTORY_PYPI_URL: "https://artifactory.devops.telekom.de/artifactory/api/pypi/saphybridcloud-cosmos-packages-pypi-local"
+
+.uv:
+  image: ghcr.io/astral-sh/uv:$UV_VERSION-python3.12-trixie-slim
+  cache:
+    key: uv-$CI_JOB_NAME_SLUG
+    paths:
+      - $UV_CACHE_DIR
+
+lint:
+  extends: .uv
+  stage: test
+  script:
+    - uvx ruff check pgsnoop tests
+    - uvx ruff format --check pgsnoop tests
+
+# The integration tests need a real PostgreSQL; each row covers a supported combination.
+test:
+  extends: .uv
+  stage: test
+  image: ghcr.io/astral-sh/uv:$UV_VERSION-python$PYTHON_VERSION-trixie-slim
+  parallel:
+    matrix:
+      - { PYTHON_VERSION: "3.11", DJANGO_VERSION: "5.2", POSTGRES_VERSION: "14" }
+      - { PYTHON_VERSION: "3.12", DJANGO_VERSION: "6.0", POSTGRES_VERSION: "16" }
+      - { PYTHON_VERSION: "3.14", DJANGO_VERSION: "6.1", POSTGRES_VERSION: "18" }
+  services:
+    - name: postgres:$POSTGRES_VERSION
+      alias: postgres
+  variables:
+    POSTGRES_USER: postgres
+    POSTGRES_PASSWORD: pgsnoop
+    POSTGRES_DB: pgsnoop
+    PGHOST: postgres
+    PGUSER: postgres
+    PGPASSWORD: pgsnoop
+    PGDATABASE: pgsnoop
+  script:
+    - uv venv
+    - uv pip install ".[test]" "django~=$DJANGO_VERSION.0"
+    - uv run --no-sync python -m django test tests --settings=tests.settings
+    - uv run --no-sync python -m django pgsnoop_makemigrations --check --settings=tests.settings
+
+build:
+  extends: .uv
+  stage: build
+  script:
+    - uv build
+    - uvx twine check dist/*
+  artifacts:
+    paths:
+      - dist/
+    expire_in: 1 week
+
+publish:
+  extends: .uv
+  stage: publish
+  needs:
+    - job: build
+      artifacts: true
+  script:
+    - VERSION=$(python3 -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")
+    - |
+      if [ -n "$CI_COMMIT_TAG" ] && [ "v$VERSION" != "$CI_COMMIT_TAG" ]; then
+        echo "Tag $CI_COMMIT_TAG does not match pyproject.toml version v$VERSION"
+        exit 1
+      fi
+    - echo "Publishing django-pgsnoop $VERSION to $ARTIFACTORY_PYPI_URL"
+    - >-
+      uv publish
+      --publish-url "$ARTIFACTORY_PYPI_URL"
+      --username "${ARTIFACTORY_PUBLISH_USER:-$ARTIFACTORY_PULL_USER}"
+      --password "${ARTIFACTORY_PUBLISH_TOKEN:-$ARTIFACTORY_PULL_TOKEN}"
+      dist/*
+  rules:
+    # Normal path: the pipeline of a version tag.
+    - if: $CI_COMMIT_TAG
+      when: always
+    # Fallback when the tag pipeline did not run.
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual
+      allow_failure: true
+    - when: never

@@ -9,7 +9,31 @@ description = "Authorization-aware multi-model search for Django and PostgreSQL"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Tekpakma" }]
+keywords = ["django", "postgresql", "search", "full-text search", "authorization"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Framework :: Django",
+    "Framework :: Django :: 5.2",
+    "Framework :: Django :: 6.0",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Database",
+    "Topic :: Internet :: WWW/HTTP :: Indexing/Search",
+    "Typing :: Typed",
+]
 dependencies = ["Django>=5.2,<6.2", "psycopg>=3.1.12"]
+
+[project.urls]
+Repository = "https://github.com/Tekpakma/django-pgsnoop"
+Mirror = "https://gitlab.devops.telekom.de/saphybridcloud/cosmos-packages/django-pgsnoop"
+Changelog = "https://github.com/Tekpakma/django-pgsnoop/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 async = ["psycopg-pool>=3.2"]
