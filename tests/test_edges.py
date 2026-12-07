@@ -155,6 +155,7 @@ class ValidationTests(SimpleTestCase):
             await search.asearch(query="x", context=CONTEXT, using="sqlite")
 
     def test_the_large_scope_memory_expires_and_is_bounded(self):
+        _large_scopes.clear()
         self.addCleanup(_large_scopes.clear)
         _remember_large_scope(None)
         self.assertFalse(_known_large_scope(None))
