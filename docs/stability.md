@@ -20,7 +20,7 @@ SemVer covers these interfaces. A 1.x release does not remove or rename them, ch
 | Semantic search | The `pgsnoop.vector` app, `pgsnoop.vector.strategies.SemanticMatch`, and `store_embedding()`. |
 | Settings | `PGSNOOP_SEARCH_ALIAS`, `PGSNOOP_OPTIONS`, `PGSNOOP_LOOKUP_TIMEOUT_MS`, `PGSNOOP_ASYNC_POOL`, and `PGSNOOP_ASYNC_MODE`, with their documented keys and defaults. |
 | Commands | `pgsnoop_makemigrations`, `pgsnoop_sql`, `pgsnoop_worker`, `pgsnoop_inspect`, `pgsnoop_reconcile`, and `pgsnoop_rebuild`, with their documented arguments and options, exit status, and the keys of `pgsnoop_inspect --json`. Human-readable output may change. |
-| System checks | The check IDs `pgsnoop.E001` to `pgsnoop.E005` and what they report. Messages and hints may change. |
+| System checks | The check IDs `pgsnoop.E001` to `pgsnoop.E007` and what they report. Messages and hints may change. |
 | Result shapes | The fields of `SearchResult`, `SearchResponse` (`results`, `complete`) and `ProviderHit`, and the keys returned by `SearchResult.as_dict()`. A minor release may add fields with defaults. |
 
 Ranking is tuned between releases. The tier order in `Tier` and the documented tie order are stable. Scores, the effect of time budgets, and the exact results for a query are not, and a minor release may change them to improve relevance or latency.

@@ -15,6 +15,8 @@
   index to start from another manager.
 - `PGSNOOP_ASYNC_POOL` accepts `max_size` and `max_idle`; `min_size` is ignored, other options
   raise `ImproperlyConfigured`. `psycopg-pool` is no longer needed; the `async` extra is empty.
+- The missing-`vector`-extension check is now `pgsnoop.E007`; it shared `pgsnoop.E005` with the
+  trigger migration check. Update `SILENCED_SYSTEM_CHECKS` if you silenced either.
 
 ### Changes
 
@@ -42,6 +44,11 @@
 - Clear errors for unregistered models, non-string queries and unencodable text, and for
   Strawberry field options that collide with the field's own arguments.
 - Tests run against PostgreSQL 14, 16 and 18, with pgvector, and with uvloop as the event loop.
+- `pgsnoop_makemigrations <app_label>` honours the app label; it wrote migrations for every app
+  and `--check app_label` failed on changes elsewhere.
+- Documentation site with an API reference, a stability policy (`docs/stability.md`) and
+  `SECURITY.md`. The package passes mypy; CI also checks branch coverage, runs the suite through
+  PgBouncer in transaction mode, and audits dependencies.
 
 ## 0.1.0
 

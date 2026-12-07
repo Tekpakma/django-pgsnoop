@@ -32,6 +32,8 @@ python manage.py check --deploy --database default
 | `pgsnoop.E003` | `check --deploy --database` | A missing `pg_trgm` extension. |
 | `pgsnoop.E004` | `check --deploy --database` | Missing, disabled, or out-of-date synchronization triggers. |
 | `pgsnoop.E005` | `check --deploy` | Missing or out-of-date trigger migrations. |
+| `pgsnoop.E006` | `check --deploy --database` | A database encoding other than UTF-8. |
+| `pgsnoop.E007` | `check --deploy --database` with `pgsnoop.vector` installed | A missing `vector` extension. |
 
 ## Workers and maintenance
 

@@ -23,7 +23,7 @@ def check_vector(app_configs, **kwargs):
                         Error(
                             f"{alias} is missing the vector extension.",
                             hint="Install pgvector on the server and run the vector app migrations.",
-                            id="pgsnoop.E005",
+                            id="pgsnoop.E007",
                         )
                     )
     return errors
