@@ -41,7 +41,7 @@
   backoff of failing events.
 - Clear errors for unregistered models, non-string queries and unencodable text, and for
   Strawberry field options that collide with the field's own arguments.
-- Tests run against PostgreSQL 14, 16 and 18, and with pgvector.
+- Tests run against PostgreSQL 14, 16 and 18, with pgvector, and with uvloop as the event loop.
 
 ## 0.1.0
 

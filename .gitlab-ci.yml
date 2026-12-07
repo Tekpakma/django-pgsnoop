@@ -51,9 +51,10 @@ lint:
     PGPASSWORD: pgsnoop
     PGDATABASE: pgsnoop
     EXTRAS: test
+    EXTRA_PACKAGES: ""
   script:
     - uv venv
-    - uv pip install ".[$EXTRAS]" "django~=$DJANGO_VERSION.0"
+    - uv pip install ".[$EXTRAS]" "django~=$DJANGO_VERSION.0" $EXTRA_PACKAGES
     - uv run --no-sync python -m django test tests --settings=tests.settings
     - uv run --no-sync python -m django pgsnoop_makemigrations --check --settings=tests.settings
 
@@ -74,6 +75,16 @@ test_vector:
     POSTGRES_IMAGE: pgvector/pgvector:pg17
     PGSNOOP_TEST_VECTOR: "1"
     EXTRAS: test,vector
+
+# Every event loop in the suite is a uvloop, as under uvicorn with uvloop installed.
+test_uvloop:
+  extends: .integration-test
+  variables:
+    PYTHON_VERSION: "3.13"
+    DJANGO_VERSION: "6.1"
+    POSTGRES_VERSION: "18"
+    PGSNOOP_TEST_UVLOOP: "1"
+    EXTRA_PACKAGES: uvloop
 
 demo_browser:
   stage: test

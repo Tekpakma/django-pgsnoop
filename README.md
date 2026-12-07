@@ -221,6 +221,8 @@ Django’s async ORM still runs queries in a thread and has no async transaction
 
 Async search opens its own connections, so it reads committed data only and cannot see writes from an open Django transaction. Set `PGSNOOP_ASYNC_MODE = "thread"` in test settings: `asearch()` then runs the same plan on Django’s connection in its worker thread and sees the test’s transaction, so `TestCase` works. Native mode tests need `TransactionTestCase`. On Windows, psycopg requires a selector event loop.
 
+Native async search runs on asyncio and on uvloop, for example under uvicorn with uvloop installed; the test suite runs on both. Trio is not supported, because psycopg's async connections need an asyncio event loop.
+
 Policies and providers keep their synchronous interfaces. Override `async def ascope_queryset(queryset, context)` when a policy must await data before it returns its lazy queryset. The default calls `scope_queryset()`, which must not query the database in an async context. Providers can define `asearch(query, context, *, limit)` as a coroutine or an async generator. Async search runs a provider’s `search()` in Django’s sync thread otherwise, so sync providers run one after another; `asearch_deferred()` runs async deferred providers concurrently. A provider that raises or outlasts the search time budget is logged on the `pgsnoop` logger and skipped, and the response is marked incomplete; the database results stay. With `hydrate=True`, async search loads instances on the same async connection.
 
 ### Strawberry GraphQL
