@@ -36,6 +36,7 @@ from .engine import (
     rank_deferred,
     run_plan,
 )
+from .observability import current_stats
 from .statements import Statement
 from .types import SearchResponse
 
@@ -381,4 +382,7 @@ async def aexecute_deferred(registry, query, context, limit):
         for provider, batch in zip(providers, batches, strict=True)
         for hit in _provider_results(provider, batch or [], limit)
     ]
+    current_stats().failed_providers.extend(
+        provider.key for provider, batch in zip(providers, batches, strict=True) if batch is None
+    )
     return rank_deferred(hits, limit)

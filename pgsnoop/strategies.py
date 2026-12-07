@@ -3,7 +3,7 @@ from typing import ClassVar, Protocol
 
 from django.contrib.postgres.search import SearchQuery, SearchRank, TrigramWordSimilarity
 from django.db.models import Exists, F, FloatField, Max, OuterRef, Q, QuerySet, Value
-from django.db.models.expressions import Expression
+from django.db.models.expressions import BaseExpression
 from django.db.models.functions import Cast, Collate, Lower
 
 from .fields import MAX_FIELD_BOOST
@@ -14,7 +14,7 @@ from .types import SearchQueryInput, Tier
 @dataclass(frozen=True, slots=True)
 class Match:
     predicate: Q
-    score: Expression
+    score: BaseExpression
 
 
 class SearchStrategy(Protocol):

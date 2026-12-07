@@ -31,6 +31,7 @@ from .authorization import (
 )
 from .fields import MAX_FIELD_BOOST, KeywordField
 from .models import SearchDocument
+from .observability import current_stats
 from .scope_first import keyed_documents, scope_keys, scoped_statement
 from .statements import RESULT_ORDER, Statement, instances_statement, values_statement
 from .strategies import (
@@ -399,6 +400,7 @@ class SearchPlan:
                     self.provider_tiers[provider.tier].append(provider)
         self.budget = _Budget(options)
         self._scope_overflow = False
+        self.stats = current_stats()
 
     @property
     def empty(self):
@@ -436,6 +438,7 @@ class SearchPlan:
             return []
         if optional_timeout_ms is not None:
             statement = replace(statement, optional_timeout_ms=optional_timeout_ms)
+        self.stats.statements += 1
         rows = yield statement
         if rows is None:
             self.complete = False
@@ -491,7 +494,7 @@ class SearchPlan:
         probe = _word_prefix_probe(match, self.authorized, groups, limit)
         rows = yield from self._fetch(values_statement(probe))
         counts = Counter(row["content_type"] for row in rows)
-        ahead = []
+        ahead: list[str] = []
         for label, _ in groups:
             if counts[label] >= limit:
                 # This model fills the page from its first IDs. Only earlier models
@@ -527,7 +530,8 @@ class SearchPlan:
                 self.authorized = self.authorized.exclude(selected_before)
                 self.base_documents = self.base_documents.exclude(selected_before)
                 selected_before = None
-            candidates = {}
+            tier_started = monotonic()
+            candidates: dict[tuple[object, str], SearchResult] = {}
             for strategy in strategies:
                 supplemental = False
                 if type(strategy) is FuzzyMatch:
@@ -601,6 +605,7 @@ class SearchPlan:
                 hits = yield ProviderCall(provider, query, self.context, remaining, budget.end)
                 if hits is None:
                     self.complete = False
+                    self.stats.failed_providers.append(provider.key)
                     continue
                 for result in _provider_results(provider, hits, remaining):
                     candidates[(provider.key, result.object_id)] = result
@@ -609,6 +614,7 @@ class SearchPlan:
             )
             selected = ranked[:remaining]
             self.results.extend(selected)
+            self.stats.tier_ms[int(tier)] = (monotonic() - tier_started) * 1000
             if (
                 self.complete
                 and remaining > 1
@@ -826,6 +832,8 @@ def deferred_providers(registry):
 def deferred_hits(provider, query, context, limit):
     """A deferred provider's hits; a failing provider is logged and contributes none."""
     hits = provider_hits(ProviderCall(provider, query, context, limit))
+    if hits is None:
+        current_stats().failed_providers.append(provider.key)
     return hits or []
 
 

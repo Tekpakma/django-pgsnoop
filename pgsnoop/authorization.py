@@ -149,7 +149,7 @@ class _SelectedKeys(Subquery):
 
     template = "(SELECT allowed_pk FROM (%(subquery)s) AS pgsnoop_scope (%(columns)s))"
 
-    def as_sql(self, compiler, connection, **extra_context):
+    def as_sql(self, compiler, connection, **extra_context):  # type: ignore[override]
         position = _key_position(self.query, connection)
         columns = ", ".join([*(f"col_{i}" for i in range(position)), "allowed_pk"])
         return super().as_sql(compiler, connection, columns=columns, **extra_context)

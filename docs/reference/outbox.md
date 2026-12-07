@@ -1,4 +1,4 @@
-# Outbox and async
+# Outbox, async and observability
 
 ::: pgsnoop.outbox
     options:
@@ -11,3 +11,9 @@
     options:
       members:
         - aclose
+
+::: pgsnoop.observability
+    options:
+      members:
+        - search_completed
+        - SearchStats

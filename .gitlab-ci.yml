@@ -40,7 +40,7 @@ typecheck:
   script:
     - >-
       uvx --with django-stubs --with "psycopg[binary]" --with strawberry-graphql
-      --with asgiref --with pgvector mypy
+      --with asgiref --with pgvector --with opentelemetry-api mypy
 
 # Known vulnerabilities in the dependencies the package allows, at their newest versions.
 audit:

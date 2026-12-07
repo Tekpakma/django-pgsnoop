@@ -14,6 +14,7 @@ Unified search for Django models, pages, and actions using PostgreSQL. Search ap
 | [Async search](async.md) | Native mode, connection pools, thread mode, uvloop and Trio, async policies and providers. |
 | [GraphQL](graphql.md) | Strawberry fields. |
 | [Operations](operations.md) | Trigger migrations, deployment checks, workers, reconcile and rebuild, upgrades, command reference. |
+| [Observability](observability.md) | The search metrics signal and OpenTelemetry spans. |
 | [Performance](performance.md) | Time budget, settings, measured results. |
 | [Testing and benchmarks](testing.md) | Integration tests, command palette and Wagtail tests, benchmarks. |
 | [Demo](demo.md) | The command palette demo. |

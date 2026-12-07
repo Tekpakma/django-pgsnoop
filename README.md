@@ -10,12 +10,13 @@ Unified search for Django models, pages, and actions using PostgreSQL. Search ap
 
 ## Install
 
-Requires Python 3.11+, Django 5.2 to 6.1, PostgreSQL 14+ (15+ with Django 6), and psycopg 3. Install `django-pgsnoop`, with extras such as `django-pgsnoop[async,strawberry]`, from your package index, or `pip install .` from this checkout.
+Requires Python 3.11+, Django 5.2 to 6.1, PostgreSQL 14+ (15+ with Django 6), and psycopg 3. Install `django-pgsnoop`, with extras such as `django-pgsnoop[strawberry,otel]`, from your package index, or `pip install .` from this checkout.
 
 | Extra | Adds |
 | --- | --- |
 | `strawberry` | Strawberry GraphQL fields. |
 | `vector` | pgvector semantic search. |
+| `otel` | OpenTelemetry spans for searches. |
 | `async` | Nothing; native async search needs no extra packages. Kept for compatibility. |
 
 Add `"django.contrib.postgres"` and `"pgsnoop"` to `INSTALLED_APPS`.
@@ -83,6 +84,7 @@ To try a command palette on 150,000 generated records, run `./demo/run.sh` from 
 - [Async search](docs/async.md): native mode, connection pools, thread mode for tests, uvloop
 - [GraphQL](docs/graphql.md): Strawberry fields
 - [Operations](docs/operations.md): trigger migrations, deployment checks, workers, reconcile and rebuild, upgrades
+- [Observability](docs/observability.md): search metrics and OpenTelemetry spans
 - [Performance](docs/performance.md): time budget, settings, measured results
 - [Testing and benchmarks](docs/testing.md)
 - [Demo](docs/demo.md): the command palette

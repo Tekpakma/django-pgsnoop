@@ -44,6 +44,9 @@
 - Clear errors for unregistered models, non-string queries and unencodable text, and for
   Strawberry field options that collide with the field's own arguments.
 - Tests run against PostgreSQL 14, 16 and 18, with pgvector, and with uvloop as the event loop.
+- Observability: the `pgsnoop.observability.search_completed` signal reports duration,
+  statements, time per tier, results, completion and failed providers of every search, and
+  with the new `otel` extra each search records an OpenTelemetry span with the same figures.
 - `pgsnoop_makemigrations <app_label>` honours the app label; it wrote migrations for every app
   and `--check app_label` failed on changes elsewhere.
 - Documentation site with an API reference, a stability policy (`docs/stability.md`) and

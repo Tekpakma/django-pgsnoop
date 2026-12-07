@@ -17,6 +17,7 @@ Install `django-pgsnoop` from your package index, or `pip install .` from a chec
 | --- | --- |
 | `strawberry` | Strawberry GraphQL fields, see [GraphQL](graphql.md). |
 | `vector` | pgvector support for semantic search, see [Providers and semantic search](providers.md#semantic-search). |
+| `otel` | OpenTelemetry spans for searches, see [Observability](observability.md). |
 | `async` | Nothing. Native async search needs no extra packages; the extra is kept for compatibility. |
 | `test` | Packages for the repository's own test suite, see [Testing](testing.md). |
 

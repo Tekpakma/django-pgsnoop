@@ -16,6 +16,7 @@ SemVer covers these interfaces. A 1.x release does not remove or rename them, ch
 | Strategies | The public classes and constants in `pgsnoop.strategies`: `SearchStrategy`, `Match`, `IdentifierMatch`, `TitleMatch`, `FullTextMatch`, `FullTextPrefixMatch`, `FuzzyMatch`, and `DEFAULT_STRATEGIES`. |
 | Strawberry | `search_field()`, `search_response_field()`, `deferred_search_field()`, and `request_context()` in `pgsnoop.contrib.strawberry`, and the GraphQL types and fields they produce: `SearchResult` and `SearchResponse`. New GraphQL fields may be added in minor releases. |
 | Async | `pgsnoop.aio.aclose()`. |
+| Observability | `pgsnoop.observability.search_completed`, `SearchStats` and its fields, and the span names and attribute keys. Minor releases may add fields and attributes; the number of statements a search runs is not stable. |
 | Outbox | `pgsnoop.outbox.enqueue()`, `pgsnoop.outbox.process_batch()`, and its `BatchResult`. |
 | Semantic search | The `pgsnoop.vector` app, `pgsnoop.vector.strategies.SemanticMatch`, and `store_embedding()`. |
 | Settings | `PGSNOOP_SEARCH_ALIAS`, `PGSNOOP_OPTIONS`, `PGSNOOP_LOOKUP_TIMEOUT_MS`, `PGSNOOP_ASYNC_POOL`, and `PGSNOOP_ASYNC_MODE`, with their documented keys and defaults. |

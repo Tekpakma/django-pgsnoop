@@ -5,6 +5,7 @@ from urllib.parse import quote
 from django.db.models import Model, QuerySet
 
 from .fields import StoredField, TextField
+from .observability import observe
 from .types import (
     RenderedDocument,
     SearchContext,
@@ -183,7 +184,10 @@ class SearchRegistry:
         """Return ordered hits and whether the search finished within its budget."""
         from .engine import execute
 
-        return execute(self, query, context, **arguments)
+        with observe("search") as stats:
+            response = execute(self, query, context, **arguments)
+            stats.results, stats.complete = len(response.results), response.complete
+        return response
 
     def search_deferred(
         self, *, query: str, context: SearchContext, limit: int = 20
@@ -191,7 +195,10 @@ class SearchRegistry:
         """Ask the deferred providers, such as AI answers, which normal searches skip."""
         from .engine import execute_deferred
 
-        return execute_deferred(self, query, context, limit)
+        with observe("search_deferred") as stats:
+            results = execute_deferred(self, query, context, limit)
+            stats.results, stats.complete = len(results), not stats.failed_providers
+        return results
 
     async def asearch(
         self,
@@ -230,7 +237,10 @@ class SearchRegistry:
         """Async search with completion status."""
         from .aio import aexecute
 
-        return await aexecute(self, query, context, **arguments)
+        with observe("search", asynchronous=True) as stats:
+            response = await aexecute(self, query, context, **arguments)
+            stats.results, stats.complete = len(response.results), response.complete
+        return response
 
     async def asearch_deferred(
         self, *, query: str, context: SearchContext, limit: int = 20
@@ -238,7 +248,10 @@ class SearchRegistry:
         """Ask the deferred providers; async providers run concurrently."""
         from .aio import aexecute_deferred
 
-        return await aexecute_deferred(self, query, context, limit)
+        with observe("search_deferred", asynchronous=True) as stats:
+            results = await aexecute_deferred(self, query, context, limit)
+            stats.results, stats.complete = len(results), not stats.failed_providers
+        return results
 
     def lookup(
         self,

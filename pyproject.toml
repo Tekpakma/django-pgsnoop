@@ -39,9 +39,10 @@ Changelog = "https://github.com/Tekpakma/django-pgsnoop/blob/main/CHANGELOG.md"
 [project.optional-dependencies]
 # Kept for compatibility: native async search needs no extra packages since 1.0.
 async = []
+otel = ["opentelemetry-api>=1.20"]
 strawberry = ["strawberry-graphql>=0.260"]
 vector = ["pgvector>=0.5"]
-test = ["psycopg[binary]>=3.1.12", "strawberry-graphql>=0.260"]
+test = ["psycopg[binary]>=3.1.12", "strawberry-graphql>=0.260", "opentelemetry-sdk>=1.20"]
 
 [tool.setuptools.packages.find]
 include = ["pgsnoop*"]
