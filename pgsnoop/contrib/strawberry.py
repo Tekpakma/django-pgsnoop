@@ -8,7 +8,7 @@
         search = search_field()
         ask = deferred_search_field()
 
-Both fields are async and run on pgsnoop's native async connections. The default context
+The fields are async and run on pgsnoop's native async connections. The default context
 loads the user with ``request.auser()``, which is safe in async code, and passes it to
 policies as ``context.attributes["user"]``.
 """
@@ -27,6 +27,8 @@ from ..types import SearchContext, SearchResult
 
 @strawberry.type(name="SearchResult", description="A search hit visible to the current user.")
 class SearchHit:
+    """The GraphQL ``SearchResult`` type: a ``pgsnoop.SearchResult`` without the instance."""
+
     object_id: str
     title: str
     description: str
@@ -40,6 +42,7 @@ class SearchHit:
 
     @classmethod
     def from_result(cls, result: SearchResult) -> "SearchHit":
+        """Convert a search result for GraphQL."""
         data = result.as_dict()
         return cls(
             object_id=data["object_id"],
@@ -111,6 +114,8 @@ def search_field(
 
 @strawberry.type(name="SearchResponse", description="Search hits and whether the search finished.")
 class SearchResponseType:
+    """The GraphQL ``SearchResponse`` type returned by ``search_response_field``."""
+
     hits: list[SearchHit]
     complete: bool = strawberry.field(
         description="False when the time budget ran out or a provider failed, so more hits may exist."
@@ -147,6 +152,9 @@ def deferred_search_field(
     context: ContextFactory = request_context,
     description: str = "Ask the deferred providers, such as AI answers.",
 ):
+    """Return an async field with `query` and `limit` (default 5) that asks the deferred
+    providers, such as AI answers, which the search fields skip."""
+
     async def resolve(info: strawberry.Info, query: str, limit: int = 5) -> list[SearchHit]:
         results = await registry.asearch_deferred(
             query=query, context=await context(info), limit=limit

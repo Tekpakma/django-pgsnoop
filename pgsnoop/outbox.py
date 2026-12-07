@@ -18,6 +18,8 @@ logger = logging.getLogger("pgsnoop")
 
 @dataclass(frozen=True, slots=True)
 class BatchResult:
+    """Events published and events that failed and will be retried, in one worker batch."""
+
     processed: int
     failed: int
 

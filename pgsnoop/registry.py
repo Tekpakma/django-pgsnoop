@@ -34,6 +34,15 @@ class _SearchArguments(TypedDict, total=False):
 
 
 class SearchIndex(Generic[ModelT]):
+    """How one model is indexed and who may see its objects. Subclass it, declare fields as
+    class attributes and register it with `@search.register(Model)`.
+
+    `synchronization` is `"trigger"` (SQL triggers, the default) or `"outbox"` (Python
+    rendering by workers). `dependencies` lists forward foreign key paths the fields read.
+    Bump `schema_version` when indexed fields change. `priority` breaks ties between
+    models; `group` names the result group (the model label by default).
+    """
+
     synchronization: ClassVar[Literal["trigger", "outbox"]] = "trigger"
     dependencies: ClassVar[tuple[str, ...]] = ()
     schema_version: ClassVar[int] = 1
@@ -58,10 +67,12 @@ class SearchIndex(Generic[ModelT]):
 
     @classmethod
     def fields(cls) -> dict[str, TextField]:
+        """The searched fields by attribute name, including inherited ones."""
         return cls._declared(TextField)
 
     @classmethod
     def stored_fields(cls) -> dict[str, StoredField]:
+        """The fields returned in result metadata without being searched."""
         return cls._declared(StoredField)
 
     @classmethod
@@ -78,6 +89,8 @@ class SearchIndex(Generic[ModelT]):
     def scope_queryset(
         self, queryset: QuerySet[ModelT], context: SearchContext
     ) -> QuerySet[ModelT]:
+        """Narrow `queryset` to the objects `context` may see. Return a lazy queryset on
+        the same model and alias; search compiles it into SQL. The default allows nothing."""
         return queryset.none()
 
     async def ascope_queryset(
@@ -88,6 +101,8 @@ class SearchIndex(Generic[ModelT]):
         return self.scope_queryset(queryset, context)
 
     def render(self, instance: ModelT) -> RenderedDocument:
+        """Project an instance for the outbox. Override it when values need Python logic."""
+
         def resolve(source):
             value = instance
             for part in source.split("__"):
@@ -106,11 +121,15 @@ class SearchIndex(Generic[ModelT]):
 
 
 class SearchRegistry:
+    """Registered indexes and providers. `pgsnoop.search` is the default registry."""
+
     def __init__(self) -> None:
         self.indexes: dict[type[Model], SearchIndex] = {}
         self.providers: dict[str, SearchProvider] = {}
 
     def register(self, model: type[ModelT]) -> Callable[[type[IndexT]], type[IndexT]]:
+        """Class decorator that registers a `SearchIndex` subclass for `model`."""
+
         def decorator(index_class: type[IndexT]) -> type[IndexT]:
             if not issubclass(index_class, SearchIndex):
                 raise TypeError("Register a SearchIndex subclass.")
@@ -122,6 +141,7 @@ class SearchRegistry:
         return decorator
 
     def register_provider(self, provider: SearchProvider) -> None:
+        """Add a non-model result source, such as pages or AI answers, under its unique key."""
         if not provider.key or provider.key in self.providers:
             raise ValueError("Search provider keys must be nonempty and unique.")
         self.providers[provider.key] = provider
@@ -141,6 +161,8 @@ class SearchRegistry:
         hydrate: bool = False,
         embedding: Sequence[float] | None = None,
     ) -> list[SearchResult]:
+        """Return the hits `context` may see, best first. See `search_response()` for
+        whether the search finished within its time budget."""
         return self.search_response(
             query=query,
             context=context,
@@ -166,6 +188,7 @@ class SearchRegistry:
     def search_deferred(
         self, *, query: str, context: SearchContext, limit: int = 20
     ) -> list[SearchResult]:
+        """Ask the deferred providers, such as AI answers, which normal searches skip."""
         from .engine import execute_deferred
 
         return execute_deferred(self, query, context, limit)
@@ -185,7 +208,7 @@ class SearchRegistry:
         hydrate: bool = False,
         embedding: Sequence[float] | None = None,
     ) -> list[SearchResult]:
-        """Search on a native asyncio connection. Requires the `async` extra."""
+        """Search on pgsnoop's native async connections, without a thread hop."""
         response = await self.asearch_response(
             query=query,
             context=context,
@@ -204,7 +227,7 @@ class SearchRegistry:
     async def asearch_response(
         self, *, query: str, context: SearchContext, **arguments: Unpack[_SearchArguments]
     ) -> SearchResponse:
-        """Async search with completion status. Requires the `async` extra."""
+        """Async search with completion status."""
         from .aio import aexecute
 
         return await aexecute(self, query, context, **arguments)
@@ -212,7 +235,7 @@ class SearchRegistry:
     async def asearch_deferred(
         self, *, query: str, context: SearchContext, limit: int = 20
     ) -> list[SearchResult]:
-        """Run deferred providers concurrently."""
+        """Ask the deferred providers; async providers run concurrently."""
         from .aio import aexecute_deferred
 
         return await aexecute_deferred(self, query, context, limit)
@@ -239,6 +262,7 @@ class SearchRegistry:
         context: SearchContext,
         using: str | None = None,
     ) -> list[SearchResult]:
+        """Async `lookup()`."""
         from .lookup import alookup
 
         return await alookup(self, references, context, using)

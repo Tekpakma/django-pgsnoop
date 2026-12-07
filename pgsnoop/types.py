@@ -8,6 +8,8 @@ from django.http import HttpRequest
 
 
 class Tier(IntEnum):
+    """Result tiers in rank order: a lower tier always ranks before a higher one."""
+
     IDENTIFIER = 10
     IDENTIFIER_PREFIX = 20
     TITLE = 30
@@ -20,6 +22,8 @@ class Tier(IntEnum):
 
 @dataclass(frozen=True, slots=True)
 class SearchContext:
+    """Who searches: the request, if any, and facts the policies read, such as the user."""
+
     request: HttpRequest | None = None
     attributes: Mapping[str, Any] = field(default_factory=dict)
 
@@ -39,6 +43,8 @@ class SearchResultData(TypedDict):
 
 @dataclass(frozen=True, slots=True)
 class SearchResult:
+    """One hit. `model` is None for provider hits; `instance` is set with `hydrate=True`."""
+
     object_id: str
     title: str
     description: str
@@ -81,6 +87,9 @@ class LookupTimeout(TimeoutError):
 
 @dataclass(frozen=True, slots=True)
 class ProviderHit:
+    """A hit from a provider. `key` identifies it within the provider; `score` must be a
+    finite number, otherwise the hit is skipped."""
+
     key: str
     title: str
     description: str = ""
@@ -109,6 +118,9 @@ class SearchProvider(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class SearchOptions:
+    """Limits and PostgreSQL settings of a search. `timeout_ms` is the whole search's time
+    budget; `fuzzy_supplement_timeout_ms` caps fuzzy matching after earlier tiers found hits."""
+
     max_limit: int = 100
     max_query_length: int = 256
     timeout_ms: int = 100
@@ -132,6 +144,8 @@ class SearchOptions:
 
 @dataclass(frozen=True, slots=True)
 class RenderedDocument:
+    """What an outbox renderer returns: field values by name, and stored metadata."""
+
     values: Mapping[str, str | None]
     metadata: Mapping[str, Any] = field(default_factory=dict)
 

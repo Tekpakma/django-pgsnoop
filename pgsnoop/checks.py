@@ -89,7 +89,7 @@ def check_database(app_configs, **kwargs):
                             f"{alias} has missing, disabled or out-of-date synchronization triggers: "
                             + ", ".join(sorted(row[0] for row in missing)),
                             obj=model,
-                            hint="Generate and apply a migration with pgsnoop_sql.",
+                            hint="Generate and apply a migration with pgsnoop_makemigrations.",
                             id="pgsnoop.E004",
                         )
                     )

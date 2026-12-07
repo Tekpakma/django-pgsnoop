@@ -5,6 +5,9 @@ MAX_FIELD_BOOST = 10
 
 @dataclass(frozen=True, slots=True)
 class TextField:
+    """A searched field: ``source`` is a model field or a ``__`` path through ``dependencies``.
+    ``boost`` from 1 to 10 weights its full-text matches."""
+
     source: str
     boost: int = 1
 
