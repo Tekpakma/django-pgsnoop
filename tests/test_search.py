@@ -4,9 +4,21 @@ from uuid import UUID
 
 from django.core.exceptions import ImproperlyConfigured
 from django.db import connection, transaction
-from django.db.models import BooleanField, Count, Exists, F, FloatField, Q, Value, Window
+from django.db.models import (
+    BooleanField,
+    Count,
+    Exists,
+    F,
+    FloatField,
+    Func,
+    IntegerField,
+    OuterRef,
+    Q,
+    Value,
+    Window,
+)
 from django.db.models.expressions import RawSQL
-from django.db.models.functions import RowNumber
+from django.db.models.functions import Lower, RowNumber
 from django.test import TestCase
 from django.test.utils import CaptureQueriesContext
 
@@ -450,6 +462,37 @@ class SearchTests(TestCase):
         )
         self.assertEqual(list(intersection), [])
         with patch.object(search.indexes[Customer], "scope_queryset", return_value=intersection):
+            self.assertEqual(find("SHIP-1", models=[Customer]), [])
+
+    def test_scalar_annotations_use_exists_and_set_returning_ones_keep_their_rows(self):
+        owned = self.customer("Vessel owned", "SHIP-1")
+        shared = self.customer("Vessel shared", "SHIP-2", owner=8)
+        self.customer("Vessel hidden", "SHIP-3", owner=8)
+        Permission.objects.create(customer=shared, principal=1)
+
+        def annotated(queryset, context):
+            grant = Permission.objects.filter(customer=OuterRef("pk"), principal=1)
+            return queryset.annotate(shared=Exists(grant), label=Lower("name")).filter(
+                Q(owner=1) | Q(shared=True)
+            )
+
+        def set_returning(queryset, context):
+            empty = Func(
+                Value("{}"),
+                function="unnest",
+                template="unnest(%(expressions)s::int[])",
+                output_field=IntegerField(),
+            )
+            return queryset.annotate(member=empty)
+
+        index = search.indexes[Customer]
+        with patch.object(index, "scope_queryset", side_effect=annotated):
+            with CaptureQueriesContext(connection) as captured:
+                hits = find("vessel", models=[Customer], hydrate=True)
+            self.assertCountEqual([hit.instance for hit in hits], [owned, shared])
+            self.assertFalse(any("pgsnoop_scope" in query["sql"] for query in captured))
+        with patch.object(index, "scope_queryset", side_effect=set_returning):
+            self.assertEqual(find("vessel", models=[Customer], hydrate=True), [])
             self.assertEqual(find("SHIP-1", models=[Customer]), [])
 
     def test_grouped_policy_without_primary_keys_fails_closed(self):

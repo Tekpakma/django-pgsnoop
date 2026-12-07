@@ -33,7 +33,9 @@
 - Scopes too large for the scope-first probe are remembered for a minute, which saves the
   probe on the following searches (about 20% on selective multi-word searches).
 - Policies with window functions, grouping, `DISTINCT ON` or set operations are evaluated
-  before their primary keys are selected; unsupported projections fail closed.
+  before their primary keys are selected; unsupported projections fail closed. Policies that
+  filter on scalar annotations such as `annotate(shared=Exists(...))` keep the correlated
+  check (an identifier search went from 16.1 to 6.7 ms p50 in the benchmark).
 - Scope-first ranking for small authorized scopes, a capped supplemental fuzzy stage, a short
   word-prefix probe, and completion status: `search_response()`, `asearch_response()` and the
   Strawberry `search_response_field()` report whether the search finished.

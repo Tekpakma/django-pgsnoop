@@ -140,8 +140,12 @@ def database_work_delta(before, after, completed):
 
 
 def benchmark(repeats, plan_dir):
+    from unittest.mock import patch
+
+    from django.db.models import Exists, OuterRef, Q
+
     from pgsnoop import SearchContext, SearchOptions, Tier, search
-    from tests.catalog.models import Contract, Customer
+    from tests.catalog.models import Contract, Customer, Permission
 
     context = SearchContext(attributes={"principal": 7})
     opts = SearchOptions(timeout_ms=100, jit=False)
@@ -178,9 +182,32 @@ def benchmark(repeats, plan_dir):
             start = perf_counter()
             perform(*args)
             durations[name].append((perf_counter() - start) * 1000)
+
+    # The same customer policy as a correlated EXISTS and as an annotation. Annotated
+    # policies are checked through a derived table when the annotation can change rows.
+    def shared(principal):
+        return Exists(Permission.objects.filter(customer=OuterRef("pk"), principal=principal))
+
+    policies = {
+        "exists_policy": lambda queryset, context: queryset.filter(
+            Q(owner=context.attributes["principal"]) | shared(context.attributes["principal"])
+        ),
+        "annotated_policy": lambda queryset, context: queryset.annotate(
+            shared=shared(context.attributes["principal"])
+        ).filter(Q(owner=context.attributes["principal"]) | Q(shared=True)),
+    }
+    policy_cases = {name: cases[name] for name in ("identifier", "full_text", "broad", "miss")}
+    for repeat in range(repeats + 1):
+        for policy, scope in policies.items():
+            with patch.object(search.indexes[Customer], "scope_queryset", side_effect=scope):
+                for name, args in policy_cases.items():
+                    start = perf_counter()
+                    perform(*args)
+                    if repeat:
+                        durations[f"{name}/{policy}"].append((perf_counter() - start) * 1000)
     for name, samples in durations.items():
         p95 = quantiles(samples, n=100, method="inclusive")[94]
-        print(f"{name:18s} p50={median(samples):7.2f} ms  p95={p95:7.2f} ms")
+        print(f"{name:34s} p50={median(samples):7.2f} ms  p95={p95:7.2f} ms")
 
     if plan_dir is None:
         return
