@@ -1,0 +1,95 @@
+# Indexing
+
+Each registered model is projected into a central PostgreSQL document table. Index updates run in the source transaction through SQL triggers, or are captured in a PostgreSQL outbox for Python processing.
+
+## Index declaration
+
+A `SearchIndex` subclass registered with `@search.register(Model)` in an app's `search_indexes.py` declares the projection.
+
+| Attribute | Default | Meaning |
+| --- | --- | --- |
+| `TextField(source, boost=1)` | | A searched text field. `boost` is an integer from 1 to 10. |
+| `KeywordField(source, boost=1)` | | An identifier with its own exact and prefix matching score. |
+| `StoredField(source)` | | A value returned in `metadata`, not searched. |
+| `synchronization` | `"trigger"` | `"trigger"` for SQL projection or `"outbox"` for Python rendering. |
+| `dependencies` | `()` | Forward foreign key paths the projection reads. |
+| `schema_version` | `1` | Bump it when the projection changes, see [Operations](operations.md#changing-an-index). |
+| `priority` | `0` | Breaks ties between models within a tier, see [Ranking](search.md#ranking). |
+| `group` | `None` | Group label of the results. `None` uses the model label, such as `customers.customer`. |
+| `url_pattern` | `None` | For example `"/customers/{object_id}"`. |
+| `manager` | `None` | Manager the policy starts from, see [Authorization](authorization.md#starting-manager). |
+
+Field sources are attribute paths such as `"name"` or `"country__name"`. Every index declares `title` as a `TextField`; it supplies the result's title. An optional `description`, also a `TextField`, supplies the result's description.
+
+### Field types
+
+Text, character, integer, UUID, boolean, decimal, and `GenericIPAddressField` columns can be indexed by SQL triggers. Addresses are indexed in their plain form, such as `10.0.0.1`, so identifier and prefix matching work for IP lookups.
+
+### Result links
+
+`url_pattern` or an overridden `url_for(object_id)` sets each result’s `url`; `url_pattern` inserts the object ID URL-encoded.
+
+### Stored fields and metadata
+
+A `StoredField` is not searched. Its value is returned in each result’s `metadata` under the attribute name, for example to show a related object’s name next to the title; a null value leaves the key out.
+
+### Dependencies
+
+`dependencies` lists forward foreign key paths of up to six hops, such as `"country__region"`, and fields read through the path or any of its prefixes. Triggers on every table along the path keep the documents current when a related row changes or is repointed.
+
+## SQL triggers
+
+The default `synchronization = "trigger"` projects fields from scalar columns, including forward foreign key paths declared in `dependencies`. The migration installs native PostgreSQL statement triggers with transition tables. Inserts, updates, and deletes through Django or SQL are captured in the same transaction, including bulk writes and `QuerySet.update()`. The central document uses the Django content type’s natural key, such as `customers.customer`, and a canonical object ID. This avoids reading or creating rows in `django_content_type` during searches and writes. [PostgreSQL trigger reference](https://www.postgresql.org/docs/15/sql-createtrigger.html)
+
+The document table has a B-tree title key, a GIN search vector, and a trigram GIN index. A companion keyword table indexes normalized identifiers independently and supports both equality and prefix scans with a single B-tree pattern index. Normalization uses PostgreSQL lowercasing. The title and keyword keys store up to 512 characters, queries accept up to 511, and each declared field contributes up to 4,096 characters to the vector. The trigram text contains the first 16,384 characters of the combined fields.
+
+Related-table triggers refresh roots that refer to the old or new related key. Writes to tables participating in these dependencies acquire the same exclusive transaction-level advisory lock. Updates acquire it only when the statement assigns a projected column, a foreign key in `dependencies`, or a key referenced by one. This serializes related writes and prevents a concurrent insert or repoint from missing a related update. These writes and maintenance use READ COMMITTED. Keep transactions short, and prefer direct fields or a different projection if this write contention is significant.
+
+Update triggers refresh only rows whose projected values changed, compared by their text representation. Writes to other columns, such as status or timestamp updates from `QuerySet.update()`, leave documents and keywords untouched. Keyword rows are updated by difference, so unchanged identifiers are not rewritten.
+
+### Limits
+
+For SQL indexes, use up to 32 fields on managed single-table models with integer, UUID, or bounded character primary keys. Forward dependencies require database constraints. Reverse or many-to-many paths, multi-table inheritance, direct writes to partitions, and trigger-disabled or `TRUNCATE` imports require explicit handling. Reconcile after an import, or rebuild if it may have changed existing documents. Trigger SQL resolves unqualified names using the database search path. Use the same trusted schema path for migrations, writes, reads, and maintenance.
+
+## Python outbox
+
+Set `synchronization = "outbox"` and generate triggers the same way. Override `render(instance)` when projection needs Python logic. It returns a `RenderedDocument` with declared field names mapped to strings or `None`, and optional JSON metadata.
+
+```python
+from pgsnoop import RenderedDocument, SearchIndex, TextField, search
+
+
+@search.register(Article)
+class ArticleSearch(SearchIndex[Article]):
+    synchronization = "outbox"
+    title = TextField("title")
+    description = TextField("body")
+
+    def scope_queryset(self, queryset, context):
+        return queryset.filter(is_published=True)
+
+    def render(self, article):
+        return RenderedDocument(
+            {"title": article.title, "description": summarize_plain_text(article.body)},
+            {"section": article.section_slug},
+        )
+```
+
+Source triggers deduplicate events per object and increment their revisions. A pending event hides any existing document until the new projection is published. Workers claim due batches with `FOR UPDATE SKIP LOCKED`, publish and acknowledge the claimed revision atomically, and retry failures with exponential backoff capped at an hour. Each failure is logged with its traceback on the `pgsnoop` logger; the event keeps only the exception type. Reconciliation leaves queued events and their backoff alone. A crash rolls back the claim and any uncommitted changes. Keep rendering local and free of side effects, since a worker holds the claimed rows during the batch and writers to the same objects can wait for it.
+
+Run the worker as described in [Operations](operations.md#workers-and-maintenance).
+
+### Inputs outside the declared dependencies
+
+For inputs outside the supported dependency declarations, capture affected root IDs with an explicit database trigger or call `pgsnoop.outbox.enqueue()` inside the same transaction and on the same connection as the source change. All mutation paths for such inputs must participate, including bulk and raw SQL writers.
+
+```python
+from django.db import transaction
+from pgsnoop.outbox import enqueue
+
+with transaction.atomic():
+    tag.save()
+    enqueue(Article, tag.articles.values_list("pk", flat=True))
+```
+
+`enqueue(model, object_ids, *, using="default")` takes a bounded set of IDs and writes them on the connection of `using`.

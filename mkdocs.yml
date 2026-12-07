@@ -1,0 +1,77 @@
+site_name: django-pgsnoop
+site_description: Authorization-aware multi-model search for Django and PostgreSQL
+repo_url: https://github.com/Tekpakma/django-pgsnoop
+repo_name: Tekpakma/django-pgsnoop
+edit_uri: ""
+
+theme:
+  name: material
+  features:
+    - content.code.copy
+    - navigation.sections
+    - navigation.top
+    - search.suggest
+
+nav:
+  - Home: index.md
+  - Guide:
+      - getting-started.md
+      - authorization.md
+      - indexing.md
+      - search.md
+      - providers.md
+      - async.md
+      - graphql.md
+  - Operations:
+      - operations.md
+      - performance.md
+      - testing.md
+      - demo.md
+  - Project:
+      - stability.md
+  - API reference:
+      - reference/index.md
+      - reference/registry.md
+      - reference/fields.md
+      - reference/types.md
+      - reference/strategies.md
+      - reference/strawberry.md
+      - reference/outbox.md
+      - reference/vector.md
+
+validation:
+  nav:
+    omitted_files: warn
+    not_found: warn
+  links:
+    not_found: warn
+    anchors: warn
+    absolute_links: warn
+    unrecognized_links: warn
+
+markdown_extensions:
+  - admonition
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.highlight
+  - pymdownx.inlinehilite
+  - pymdownx.superfences
+
+plugins:
+  - search
+  - mkdocstrings:
+      handlers:
+        python:
+          paths: [.]
+          options:
+            docstring_style: google
+            filters: ["!^_"]
+            members_order: source
+            merge_init_into_class: true
+            show_root_heading: true
+            show_root_full_path: false
+            show_if_no_docstring: true
+            show_signature_annotations: true
+            show_source: false
+            heading_level: 2

@@ -249,3 +249,18 @@ publish:
       when: manual
       allow_failure: true
     - when: never
+
+# Documentation site with the API reference generated from docstrings; fails on broken links.
+docs:
+  extends: .uv
+  stage: test
+  variables:
+    NO_MKDOCS_2_WARNING: "1"
+  script:
+    - >-
+      uvx --from "mkdocs>=1.6,<2" --with "mkdocs-material>=9.6,<10" --with "mkdocstrings[python]>=1,<2"
+      mkdocs build --strict
+  artifacts:
+    paths:
+      - site/
+    expire_in: 1 week
