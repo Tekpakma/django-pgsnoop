@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "django-pgsnoop"
-version = "0.1.0"
+version = "1.0.0"
 description = "Authorization-aware multi-model search for Django and PostgreSQL"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -13,10 +13,11 @@ license-files = ["LICENSE"]
 authors = [{ name = "Tekpakma" }]
 keywords = ["django", "postgresql", "search", "full-text search", "authorization"]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 5 - Production/Stable",
     "Framework :: Django",
     "Framework :: Django :: 5.2",
     "Framework :: Django :: 6.0",
+    "Framework :: Django :: 6.1",
     "Intended Audience :: Developers",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
@@ -36,10 +37,11 @@ Mirror = "https://gitlab.devops.telekom.de/saphybridcloud/cosmos-packages/django
 Changelog = "https://github.com/Tekpakma/django-pgsnoop/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
-async = ["psycopg-pool>=3.2"]
+# Kept for compatibility: native async search needs no extra packages since 1.0.
+async = []
 strawberry = ["strawberry-graphql>=0.260"]
 vector = ["pgvector>=0.5"]
-test = ["psycopg[binary]>=3.1.12", "psycopg-pool>=3.2", "strawberry-graphql>=0.260"]
+test = ["psycopg[binary]>=3.1.12", "strawberry-graphql>=0.260"]
 
 [tool.setuptools.packages.find]
 include = ["pgsnoop*"]

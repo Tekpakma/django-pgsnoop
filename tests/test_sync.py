@@ -73,7 +73,10 @@ class SynchronizationTests(TransactionTestCase):
         keywords = dict(SearchKeyword.objects.values_list("value", "id"))
         with transaction.atomic(), connection.cursor() as cursor:
             Customer.objects.filter(pk=customer.pk).update(owner=2)
-            cursor.execute("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'")
+            cursor.execute(
+                "SELECT count(*) FROM pg_locks "
+                "WHERE locktype = 'advisory' AND pid = pg_backend_pid()"
+            )
             self.assertEqual(cursor.fetchone()[0], 0)
         Customer.objects.filter(pk=customer.pk).update(name="Stable")
         self.assertEqual(SearchDocument.objects.get(pk=document.pk).revision, document.revision)

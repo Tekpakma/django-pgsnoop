@@ -5,7 +5,7 @@ from django.db.models import Exists, OuterRef, TextField
 from django.db.models.functions import Cast
 
 from .indexing import definition
-from .models import SearchDocument
+from .models import OutboxEvent, SearchDocument
 from .outbox import enqueue
 from .trigger_sql import RELATION_LOCK, names, quote
 
@@ -54,6 +54,15 @@ def refresh_index(model, index, *, using=DEFAULT_DB_ALIAS, batch_size=500, full=
             cursor.execute("SELECT pg_advisory_xact_lock(%s)", [RELATION_LOCK])
 
     def synchronize(ids, cursor):
+        if not is_sql:
+            # Objects already queued are pending anyway; enqueueing them again would reset
+            # the retry backoff of events that keep failing on every reconcile run.
+            queued = set(
+                OutboxEvent.objects.using(using)
+                .filter(content_type=label, object_id__in=[str(pk) for pk in ids])
+                .values_list("object_id", flat=True)
+            )
+            ids = [pk for pk in ids if str(pk) not in queued]
         if not ids:
             return
         if is_sql:

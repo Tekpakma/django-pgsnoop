@@ -167,9 +167,11 @@ def sync_function(spec, connection):
         if metadata
         else "'{}'::jsonb"
     )
+    # A cached generic plan assumes a handful of IDs; bulk writes pass thousands and then get
+    # nested loops that are many times slower than a plan for the actual array.
     return f"""
     CREATE OR REPLACE FUNCTION {quote(names(model) + "_sync")}(p_ids text[]) RETURNS void
-    LANGUAGE plpgsql AS $pgsnoop$
+    LANGUAGE plpgsql SET plan_cache_mode = force_custom_plan AS $pgsnoop$
     BEGIN
         IF cardinality(p_ids) = 0 THEN
             RETURN;
@@ -260,7 +262,7 @@ def _events(spec, root, related):
         ("update", ("old_rows", "new_rows")),
         ("delete", ("old_rows",)),
     ):
-        for number, (source, paths) in enumerate([(root, ())] + list(related.items())):
+        for number, (source, paths) in enumerate([(root, ()), *related.items()]):
             dirty = []
             if event == "update" and selective and not paths:
                 # Unchanged projections cannot change the document or its keywords.

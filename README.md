@@ -84,7 +84,7 @@ python manage.py pgsnoop_rebuild customers.Customer
 
 pgsnoop’s own migrations and the generated trigger migrations run only on PostgreSQL. On other databases they record the model state and create nothing, so a project can keep a SQLite test configuration. Search itself requires PostgreSQL.
 
-Text, character, integer, UUID, boolean, decimal, and `GenericIPAddressField` columns can be indexed by SQL triggers. Addresses are indexed in their plain form, such as `10.0.0.1`, so identifier and prefix matching work for IP lookups. `url_pattern` or an overridden `url_for(object_id)` sets each result’s `url`.
+Text, character, integer, UUID, boolean, decimal, and `GenericIPAddressField` columns can be indexed by SQL triggers. Addresses are indexed in their plain form, such as `10.0.0.1`, so identifier and prefix matching work for IP lookups. `url_pattern` or an overridden `url_for(object_id)` sets each result’s `url`; `url_pattern` inserts the object ID URL-encoded.
 
 A `StoredField` is not searched. Its value is returned in each result’s `metadata` under the attribute name, for example to show a related object’s name next to the title; a null value leaves the key out. `dependencies` lists forward foreign key paths of up to six hops, such as `"country__region"`, and fields read through the path or any of its prefixes. Triggers on every table along the path keep the documents current when a related row changes or is repointed.
 
@@ -116,6 +116,8 @@ Reference lookups use a PostgreSQL statement timeout of 100 ms by default. Set `
 
 `scope_queryset()` defaults to an empty queryset. Return a lazy queryset for the registered model on the supplied alias. Search compiles it into an SQL existence or membership predicate. Access changes take effect on subsequent searches without rewriting documents. Search uses the current statement snapshot on the primary and can see the caller’s writes when it uses the same connection. Separate connections see committed writes.
 
+The queryset a policy receives starts from the model's default manager, so a manager that hides soft-deleted or other tenants' rows hides them in search, lookups, and hydration too. Set `manager = "all_objects"` on the index to start from another manager, for example one that includes archived rows for an audit search. Indexing always covers every row of the table.
+
 Policies and filters with window calculations, grouping, slices, `DISTINCT ON`, or set operations are evaluated before search selects their primary keys. Keep the model's primary key in the projection for these querysets. Every arm of a combined queryset must use the same model and select its primary key in the same position. An unsupported projection raises `ImproperlyConfigured` before results can be returned.
 
 Every projected title, description, keyword, and metadata value must be visible to anyone allowed to see the source object. When a related field has its own visibility rules, enforce those rules in the root policy or leave that field out of the index. Keep `SearchDocument`, `SearchKeyword`, and `OutboxEvent` on the operator side of your application. Build search suggestions through the same authorized search API.
@@ -128,7 +130,7 @@ When an earlier tier finds an authorized model result, the built-in fuzzy stage 
 
 `pgsnoop.strategies` exposes the built-in strategies and `DEFAULT_STRATEGIES`. Pass a sequence through `strategies=` to change the set. Custom strategies implement `SearchStrategy.match()` and return a `Match` with a Django predicate and numeric score expression. The engine intersects that predicate with the authorized documents.
 
-For a command palette, use `IdentifierMatch(stop_on_unique=True)` in place of the exact identifier strategy when the application recognizes a complete identifier. If the exact tier yields one authorized model hit and would otherwise continue, search returns it without running lower tiers. Zero or multiple authorized exact hits continue through the remaining strategies. Use `IdentifierMatch(prefix=True)` for a declared identifier prefix. `FuzzyMatch(fallback_only=True)` spends time on typo recovery only when earlier tiers found no authorized model hit.
+For a command palette, use `IdentifierMatch(stop_on_unique=True)` in place of the exact identifier strategy when the application recognizes a complete identifier. If the exact tier yields one authorized model hit and would otherwise continue, search returns it without running lower tiers, including providers in those tiers. Zero or multiple authorized exact hits continue through the remaining strategies. Use `IdentifierMatch(prefix=True)` for a declared identifier prefix. `FuzzyMatch(fallback_only=True)` spends time on typo recovery only when earlier tiers found no authorized model hit.
 
 For typeahead, add `FullTextPrefixMatch()` to `DEFAULT_STRATEGIES` in `strategies=`. It matches the final alphabetic word as a prefix once it has at least two letters. Earlier words are matched as whole terms. It uses the existing search vector and ranks after weighted whole-word full-text matches and before fuzzy matches. A bounded scan in result order can settle dense prefixes. Sparse prefixes use candidate retrieval through the search vector and keep the same model priority and object ID tie order. When search already returns a final-word completion shorter than the minimum fuzzy length, it skips the supplemental fuzzy pass.
 
@@ -172,7 +174,7 @@ class ArticleSearch(SearchIndex[Article]):
         )
 ```
 
-Source triggers deduplicate events per object and increment their revisions. A pending event hides any existing document until the new projection is published. Workers claim due batches with `FOR UPDATE SKIP LOCKED`, publish and acknowledge the claimed revision atomically, and retry failures with exponential backoff capped at an hour. A crash rolls back the claim and any uncommitted changes. Keep rendering local and free of side effects, since a worker holds the claimed rows during the batch and writers to the same objects can wait for it.
+Source triggers deduplicate events per object and increment their revisions. A pending event hides any existing document until the new projection is published. Workers claim due batches with `FOR UPDATE SKIP LOCKED`, publish and acknowledge the claimed revision atomically, and retry failures with exponential backoff capped at an hour. Each failure is logged with its traceback on the `pgsnoop` logger; the event keeps only the exception type. Reconciliation leaves queued events and their backoff alone. A crash rolls back the claim and any uncommitted changes. Keep rendering local and free of side effects, since a worker holds the claimed rows during the batch and writers to the same objects can wait for it.
 
 For inputs outside the supported dependency declarations, capture affected root IDs with an explicit database trigger or call `pgsnoop.outbox.enqueue()` inside the same transaction and on the same connection as the source change. All mutation paths for such inputs must participate, including bulk and raw SQL writers.
 
@@ -208,35 +210,36 @@ Use a dedicated alias connected to the same primary database and schema as the s
 
 ## Async search
 
-Install `pip install '.[async]'` and await the async variants from ASGI views or async GraphQL resolvers.
+Await the async variants from ASGI views or async GraphQL resolvers. They need no extra packages; the `async` extra is kept for compatibility.
 
 ```python
 results = await search.asearch(query="CP-1234", context=SearchContext(request=request))
 answers = await search.asearch_deferred(query="CP-1234", context=SearchContext(request=request))
 ```
 
-Django’s async ORM still runs queries in a thread and has no async transactions. `asearch()` runs the same search plan on a psycopg `AsyncConnectionPool` instead, with no thread hop. The pool uses the connection settings of the search alias, including PgBouncer options, time zone, role, and isolation level. Each event loop gets its own pool. Configure it with `PGSNOOP_ASYNC_POOL`, which defaults to `{"min_size": 1, "max_size": 10}`, and call `await pgsnoop.aio.aclose()` at shutdown. Pooled connections are not health-checked on checkout. When one turns out to be closed, search discards the dead idle connections and retries once.
+Django’s async ORM still runs queries in a thread and has no async transactions. `asearch()` runs the same search plan on psycopg async connections instead, with no thread hop. They use the connection settings of the search alias, including PgBouncer options, time zone, role, and isolation level. Each event loop keeps its own small pool without background tasks. Configure it with `PGSNOOP_ASYNC_POOL`, which defaults to `{"max_size": 10, "max_idle": 300}`: at most ten connections per loop and alias, and idle connections are replaced after 300 seconds. The pool closes with its event loop, so `asyncio.run()` and `async_to_sync()` calls from WSGI views or task workers leave no connections behind; a long-lived ASGI server can also call `await pgsnoop.aio.aclose()` at shutdown. Waiting for a free connection and connecting count against the search time budget; a search that cannot get one in time returns an incomplete response. Pooled connections are not health-checked on checkout. When one turns out to be closed, search discards the idle connections and retries once within the same budget.
 
 Async search opens its own connections, so it reads committed data only and cannot see writes from an open Django transaction. Set `PGSNOOP_ASYNC_MODE = "thread"` in test settings: `asearch()` then runs the same plan on Django’s connection in its worker thread and sees the test’s transaction, so `TestCase` works. Native mode tests need `TransactionTestCase`. On Windows, psycopg requires a selector event loop.
 
-Policies and providers keep their synchronous interfaces. Override `async def ascope_queryset(queryset, context)` when a policy must await data before it returns its lazy queryset. The default calls `scope_queryset()`, which must not query the database in an async context. Providers can define `asearch(query, context, *, limit)` as a coroutine or an async generator. Async search runs a provider’s `search()` in a thread otherwise, and `asearch_deferred()` runs deferred providers concurrently. With `hydrate=True`, async search loads instances on the same async connection.
+Policies and providers keep their synchronous interfaces. Override `async def ascope_queryset(queryset, context)` when a policy must await data before it returns its lazy queryset. The default calls `scope_queryset()`, which must not query the database in an async context. Providers can define `asearch(query, context, *, limit)` as a coroutine or an async generator. Async search runs a provider’s `search()` in Django’s sync thread otherwise, so sync providers run one after another; `asearch_deferred()` runs async deferred providers concurrently. A provider that raises or outlasts the search time budget is logged on the `pgsnoop` logger and skipped, and the response is marked incomplete; the database results stay. With `hydrate=True`, async search loads instances on the same async connection.
 
 ### Strawberry GraphQL
 
-Install `pip install '.[async,strawberry]'` and add the fields to a query type.
+Install `pip install '.[strawberry]'` and add the fields to a query type.
 
 ```python
 import strawberry
-from pgsnoop.contrib.strawberry import deferred_search_field, search_field
+from pgsnoop.contrib.strawberry import deferred_search_field, search_field, search_response_field
 
 
 @strawberry.type
 class Query:
     search = search_field()
+    search_response = search_response_field()
     ask = deferred_search_field()
 ```
 
-`search(query: String!, limit: Int = 20)` returns `SearchResult` objects with `objectId`, `title`, `description`, `group`, `tier`, `score`, `model`, `provider`, `url`, and JSON `metadata`. The default context passes the user to policies as `context.attributes["user"]`. A user that the view already resolved, for example from a DRF token, is used as is, and a lazy session user is loaded with `request.auser()`. Pass `context=` with an async function of `info` to add request-scoped facts, such as group memberships loaded once per request. Other keyword arguments, such as `models=` or `include_providers=`, go to `asearch()`.
+`search(query: String!, limit: Int = 20)` returns `SearchResult` objects with `objectId`, `title`, `description`, `group`, `tier`, `score`, `model`, `provider`, `url`, and JSON `metadata`. `searchResponse` returns `{ hits, complete }`; `complete` is false when the time budget ran out or a provider failed, so a client can say that more results may exist. The default context passes the user to policies as `context.attributes["user"]`. A user that the view already resolved, for example from a DRF token, is used as is, and a lazy session user is loaded with `request.auser()`. Pass `context=` with an async function of `info` to add request-scoped facts, such as group memberships loaded once per request. Other keyword arguments, such as `models=` or `include_providers=`, go to `asearch()`; `query`, `limit`, and `context` are the field's own arguments and are rejected there.
 
 ## Providers and semantic search
 

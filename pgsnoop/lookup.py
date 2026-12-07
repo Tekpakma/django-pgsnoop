@@ -54,8 +54,8 @@ def _alias(using):
     return using
 
 
-def _sources(wanted, using):
-    return {model: model._base_manager.using(using).all() for model in wanted}
+def _sources(registry, wanted, using):
+    return {model: registry.indexes[model].source_queryset(model, using) for model in wanted}
 
 
 def _rows(registry, wanted, policies, using):
@@ -134,7 +134,7 @@ def lookup(
     if not order:
         return []
     using = _alias(using)
-    sources = _sources(wanted, using)
+    sources = _sources(registry, wanted, using)
     try:
         policies = resolve_scopes(registry, sources, context, using)
     except (OperationalError, QueryCanceled) as error:
@@ -152,7 +152,7 @@ async def alookup(
     if not order:
         return []
     using = _alias(using)
-    sources = _sources(wanted, using)
+    sources = _sources(registry, wanted, using)
     try:
         policies = await aresolve_scopes(registry, sources, context, using, thread_bound=True)
     except (OperationalError, QueryCanceled) as error:

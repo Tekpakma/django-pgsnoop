@@ -124,7 +124,7 @@ def _key_position(query, connection):
     # compiler's SELECT order so deferred fields and window wrappers keep their shape.
     query = query.clone()
     selected, _, _ = query.get_compiler(connection=connection).get_select()
-    for position, (expression, _, _) in enumerate(selected):
+    for position, (expression, _, _) in enumerate(selected):  # noqa: B007 - used after the loop
         if (
             isinstance(expression, Col)
             and expression.alias == query.base_table
@@ -168,7 +168,7 @@ def authorized_documents(documents, scopes, filters):
         pk = model._meta.pk
         branch = Q(content_type=label, schema_version=index.schema_version)
         # CASE protects integer and UUID casts across models in the same SQL statement.
-        # Preserve the policy’s chosen rows when adding a PK filter would change its semantics.
+        # Preserve the policy's chosen rows when adding a PK filter would change its semantics.
         if _needs_membership(scope.query):
             source_pk = Case(When(content_type=label, then=Cast("object_id", pk)), output_field=pk)
             branch &= Q(In(source_pk, _SelectedKeys(scope, output_field=pk)))

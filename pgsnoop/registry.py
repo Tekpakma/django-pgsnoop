@@ -1,5 +1,6 @@
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, ClassVar, Generic, Literal, TypedDict, TypeVar, Unpack
+from urllib.parse import quote
 
 from django.db.models import Model, QuerySet
 
@@ -40,10 +41,20 @@ class SearchIndex(Generic[ModelT]):
     group: ClassVar[str | None] = None
     # For example "/servers/{object_id}". Override url_for() for anything else.
     url_pattern: ClassVar[str | None] = None
+    # Manager whose queryset the policy narrows, by attribute name; None for the model's
+    # default manager, so a manager that hides soft-deleted rows also hides them in search.
+    manager: ClassVar[str | None] = None
 
     def url_for(self, object_id: str) -> str | None:
-        """Return the link shown for a result of this index."""
-        return None if self.url_pattern is None else self.url_pattern.format(object_id=object_id)
+        """Return the link shown for a result of this index. The object ID is URL-encoded."""
+        if self.url_pattern is None:
+            return None
+        return self.url_pattern.format(object_id=quote(str(object_id), safe=""))
+
+    def source_queryset(self, model: type[ModelT], using: str) -> QuerySet[ModelT]:
+        """The rows the policy starts from: all rows of the configured manager."""
+        manager = model._default_manager if self.manager is None else getattr(model, self.manager)
+        return manager.using(using).all()
 
     @classmethod
     def fields(cls) -> dict[str, TextField]:

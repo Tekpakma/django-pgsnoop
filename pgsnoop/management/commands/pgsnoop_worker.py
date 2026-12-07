@@ -14,7 +14,7 @@ class Command(IndexCommand):
 
     def handle(self, *args, **options):
         if not 1 <= options["batches"] <= 10000 or not 1 <= options["batch_size"] <= 1000:
-            raise CommandError("Use 1–10000 batches and a batch size of 1–1000.")
+            raise CommandError("Use 1 to 10000 batches and a batch size of 1 to 1000.")
         labels = {model._meta.label_lower for model, _ in self.registrations(options["models"])}
         processed = failed = 0
         for _ in range(options["batches"]):

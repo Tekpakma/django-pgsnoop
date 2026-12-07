@@ -1,5 +1,48 @@
 # Changelog
 
+## 1.0.0
+
+### Upgrade notes
+
+- **Regenerate the trigger migrations** with `pgsnoop_makemigrations` and apply them. The
+  trigger sync functions now plan each call for its actual IDs; until then `check --deploy`
+  reports the old triggers as out of date.
+- Migration `pgsnoop.0002_outbox_queued_at` adds a column to the outbox table and briefly needs
+  an exclusive lock on it. Stop `pgsnoop_worker` during the migration, or writes to
+  outbox-indexed models wait behind a running batch.
+- Policies now start from the model's **default manager** instead of the base manager, so a
+  manager that hides soft-deleted rows also hides them in search. Set `manager = "..."` on an
+  index to start from another manager.
+- `PGSNOOP_ASYNC_POOL` accepts `max_size` and `max_idle`; `min_size` is ignored, other options
+  raise `ImproperlyConfigured`. `psycopg-pool` is no longer needed; the `async` extra is empty.
+
+### Changes
+
+- Async search keeps its own small connection pool per event loop without background tasks. It
+  closes with the loop, so `asyncio.run()` and `async_to_sync()` from WSGI views and task
+  workers no longer leak connections. Waiting for and opening a connection count against the
+  time budget; a retry after a dropped connection keeps the original budget.
+- Search settings no longer leak into the caller's transaction when autocommit is off.
+- A provider that raises or outlasts the time budget is logged on the `pgsnoop` logger and
+  skipped; the database results stay and the response is marked incomplete. Deferred providers
+  fail independently. Hits without a finite numeric score are skipped.
+- Trigger sync functions use `plan_cache_mode = force_custom_plan`: repeated bulk writes no
+  longer slow down 5–10× once PostgreSQL switches to a generic plan.
+- Scopes too large for the scope-first probe are remembered for a minute, which saves the
+  probe on the following searches (about 20% on selective multi-word searches).
+- Policies with window functions, grouping, `DISTINCT ON` or set operations are evaluated
+  before their primary keys are selected; unsupported projections fail closed.
+- Scope-first ranking for small authorized scopes, a capped supplemental fuzzy stage, a short
+  word-prefix probe, and completion status: `search_response()`, `asearch_response()` and the
+  Strawberry `search_response_field()` report whether the search finished.
+- Policy and lookup timeouts fail closed and keep the caller's transaction intact.
+- `url_pattern` inserts the object ID URL-encoded.
+- Outbox failures are logged with their traceback; reconciliation no longer resets the retry
+  backoff of failing events.
+- Clear errors for unregistered models, non-string queries and unencodable text, and for
+  Strawberry field options that collide with the field's own arguments.
+- Tests run against PostgreSQL 14, 16 and 18, and with pgvector.
+
 ## 0.1.0
 
 First release.

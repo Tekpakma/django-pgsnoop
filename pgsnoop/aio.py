@@ -1,17 +1,21 @@
 """Native asyncio search on psycopg connection pools built from Django's DATABASES.
 
 Django's ORM still runs async queries in threads and has no async transactions. This
-module runs the same search plan as `engine.execute` on a psycopg `AsyncConnectionPool`.
+module runs the same search plan as `engine.execute` on psycopg async connections, pooled
+per event loop.
 """
 
 import asyncio
 import sys
 import weakref
+from contextlib import aclosing, asynccontextmanager
 from itertools import islice
+from time import monotonic
 
 import psycopg
 from asgiref.sync import sync_to_async
 from django.conf import settings
+from django.core.exceptions import ImproperlyConfigured
 from django.db import OperationalError, connections
 from psycopg import sql
 
@@ -27,6 +31,7 @@ from .engine import (
     configure_optional_timeout,
     configure_sql,
     deferred_providers,
+    logger,
     prepare,
     rank_deferred,
     run_plan,
@@ -36,40 +41,125 @@ from .types import SearchResponse
 
 _pools: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict]" = weakref.WeakKeyDictionary()
 
+_POOL_DEFAULTS = {"max_size": 10, "max_idle": 300.0}
 
-def _new_pool(alias):
-    from psycopg_pool import AsyncConnectionPool
 
-    wrapper = connections[alias]
-    options = wrapper.settings_dict["OPTIONS"]
-    kwargs = wrapper.get_connection_params()
-    kwargs["cursor_factory"] = (
-        psycopg.AsyncClientCursor
-        if client_side_binding(wrapper.settings_dict)
-        else psycopg.AsyncCursor
-    )
-    isolation_level = options.get("isolation_level")
-    timezone_name = wrapper.timezone_name
-    role = options.get("assume_role")
+class PoolTimeout(Exception):
+    """No connection became available within the search time budget."""
 
-    async def configure(connection):
-        # Mirror the session state Django gives its own connections.
-        await connection.set_autocommit(True)
-        if isolation_level is not None:
-            await connection.set_isolation_level(psycopg.IsolationLevel(isolation_level))
-        if timezone_name and connection.info.parameter_status("TimeZone") != timezone_name:
-            await connection.execute("SELECT set_config('TimeZone', %s, false)", [timezone_name])
-        if role:
-            await connection.execute(sql.SQL("SET ROLE {}").format(sql.Literal(role)))
 
-    pool_options = {"min_size": 1, "max_size": 10, **getattr(settings, "PGSNOOP_ASYNC_POOL", {})}
-    return AsyncConnectionPool(
-        kwargs=kwargs,
-        configure=configure,
-        open=False,
-        name=f"pgsnoop-{alias}",
-        **pool_options,
-    )
+class _LoopPool:
+    """Connections of one event loop for one database alias.
+
+    The pool runs no background tasks, so `asyncio.run()` and `async_to_sync()` always finish,
+    and the loop's shutdown of async generators closes the idle connections.
+    """
+
+    def __init__(self, alias):
+        options = {**_POOL_DEFAULTS, **getattr(settings, "PGSNOOP_ASYNC_POOL", {})}
+        options.pop("min_size", None)  # Accepted for compatibility; connections open on demand.
+        unknown = options.keys() - _POOL_DEFAULTS.keys()
+        if unknown:
+            raise ImproperlyConfigured(
+                f"Unknown PGSNOOP_ASYNC_POOL options: {', '.join(sorted(unknown))}."
+            )
+        self.alias = alias
+        self.max_idle = float(options["max_idle"])
+        self.slots = asyncio.Semaphore(int(options["max_size"]))
+        self.idle: list[tuple[psycopg.AsyncConnection, float]] = []
+        self.closed = False
+
+    async def _connect(self):
+        wrapper = connections[self.alias]
+        options = wrapper.settings_dict["OPTIONS"]
+        kwargs = wrapper.get_connection_params()
+        kwargs["cursor_factory"] = (
+            psycopg.AsyncClientCursor
+            if client_side_binding(wrapper.settings_dict)
+            else psycopg.AsyncCursor
+        )
+        connection = await psycopg.AsyncConnection.connect(**kwargs)
+        try:
+            # Mirror the session state Django gives its own connections.
+            await connection.set_autocommit(True)
+            isolation_level = options.get("isolation_level")
+            if isolation_level is not None:
+                await connection.set_isolation_level(psycopg.IsolationLevel(isolation_level))
+            timezone_name = wrapper.timezone_name
+            if timezone_name and connection.info.parameter_status("TimeZone") != timezone_name:
+                await connection.execute(
+                    "SELECT set_config('TimeZone', %s, false)", [timezone_name]
+                )
+            if role := options.get("assume_role"):
+                await connection.execute(sql.SQL("SET ROLE {}").format(sql.Literal(role)))
+        except BaseException:
+            await connection.close()
+            raise
+        return connection
+
+    async def _checkout(self):
+        await self.slots.acquire()
+        try:
+            while self.idle:
+                connection, returned_at = self.idle.pop()
+                if connection.closed or monotonic() - returned_at > self.max_idle:
+                    await connection.close()
+                    continue
+                return connection
+            return await self._connect()
+        except BaseException:
+            self.slots.release()
+            raise
+
+    @asynccontextmanager
+    async def connection(self, within=None):
+        """A connection for the block; waiting and connecting must finish `within` seconds."""
+        if self.closed:
+            raise RuntimeError("The search connection pool is closed.")
+        try:
+            connection = await asyncio.wait_for(self._checkout(), within)
+        except TimeoutError:
+            raise PoolTimeout from None
+        try:
+            yield connection
+        finally:
+            reusable = (
+                not self.closed
+                and not connection.closed
+                and not connection.broken
+                and connection.info.transaction_status == psycopg.pq.TransactionStatus.IDLE
+            )
+            if reusable:
+                self.idle.append((connection, monotonic()))
+            else:
+                await connection.close()
+            self.slots.release()
+
+    async def check(self):
+        """Discard idle connections, for example after the server closed one of them."""
+        idle, self.idle = self.idle, []
+        for connection, _ in idle:
+            await connection.close()
+
+    async def close(self):
+        self.closed = True
+        await self.check()
+
+
+async def _closing(pool):
+    """Closes the pool when its event loop finalizes its async generators.
+
+    `asyncio.run()` and asgiref's `async_to_sync` do that before they close the loop, so pools
+    of short-lived loops (WSGI views, task workers) leave no connections open.
+    """
+    try:
+        yield
+    finally:
+        await pool.close()
+        loop_pools = _pools.get(asyncio.get_running_loop(), {})
+        for alias, (entry, _) in list(loop_pools.items()):
+            if entry is pool:
+                del loop_pools[alias]
 
 
 async def _pool(alias):
@@ -80,24 +170,32 @@ async def _pool(alias):
             "asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())."
         )
     pools = _pools.setdefault(loop, {})
-    pool = pools.get(alias)
-    if pool is None:
-        pool = pools[alias] = _new_pool(alias)
-    if pool.closed:
-        await pool.open()
-    return pool
+    entry = pools.get(alias)
+    if entry is None:
+        pool = _LoopPool(alias)
+        closer = _closing(pool)
+        # Starting the generator registers it with the loop's shutdown of async generators.
+        await anext(closer)
+        entry = pools[alias] = (pool, closer)
+    return entry[0]
 
 
 async def aclose():
     """Close the pools opened on the running event loop, for example at ASGI shutdown."""
-    pools = _pools.pop(asyncio.get_running_loop(), {})
-    await asyncio.gather(*(pool.close() for pool in pools.values()))
+    entries = _pools.pop(asyncio.get_running_loop(), {})
+    await asyncio.gather(*(closer.aclose() for _, closer in entries.values()))
 
 
-async def _provider_hits(operation: ProviderCall):
+def _remaining(deadline):
+    return None if deadline is None else max(deadline - monotonic(), 0)
+
+
+async def _collect(operation: ProviderCall):
     provider, limit = operation.provider, operation.limit
     asearch = getattr(provider, "asearch", None)
     if asearch is None:
+        # Django's sync thread, so ORM use in providers is safe; providers that should overlap
+        # implement asearch().
         return await sync_to_async(
             lambda: list(
                 islice(provider.search(operation.query, operation.context, limit=limit), limit)
@@ -106,12 +204,25 @@ async def _provider_hits(operation: ProviderCall):
     hits = asearch(operation.query, operation.context, limit=limit)
     if hasattr(hits, "__aiter__"):
         collected = []
-        async for hit in hits:
-            collected.append(hit)
-            if len(collected) >= limit:
-                break
+        async with aclosing(hits):
+            async for hit in hits:
+                collected.append(hit)
+                if len(collected) >= limit:
+                    break
         return collected
     return list(islice(await hits, limit))
+
+
+async def _provider_hits(operation: ProviderCall):
+    """A provider's hits, or None when it failed or ran out of the search's time."""
+    key = operation.provider.key
+    try:
+        return await asyncio.wait_for(_collect(operation), _remaining(operation.deadline))
+    except TimeoutError:
+        logger.warning("Search provider %r exceeded the search time budget.", key)
+    except Exception:
+        logger.exception("Search provider %r failed.", key)
+    return None
 
 
 async def _query(statement, connection, messages):
@@ -230,12 +341,17 @@ async def aexecute(
         return await sync_to_async(run_plan)(plan)
     pool = await _pool(using)
     combined = client_side_binding(connections[using].settings_dict)
+    deadline = plan.budget.end
     retried = False
     while True:
         connection = None
         try:
-            async with pool.connection() as connection:
+            # Waiting for a free connection counts against the search's time budget.
+            async with pool.connection(within=_remaining(deadline)) as connection:
                 await _run(plan, connection, combined)
+            return plan.response()
+        except PoolTimeout:
+            plan.complete = False
             return plan.response()
         except psycopg.OperationalError:
             # Pooled connections are handed out without a health check round trip. When
@@ -247,6 +363,8 @@ async def aexecute(
         plan = await build()
         if plan is None:
             return SearchResponse([], complete=False)
+        # The retry spends what is left of the original budget.
+        plan.budget.end = deadline
 
 
 async def aexecute_deferred(registry, query, context, limit):
@@ -254,12 +372,13 @@ async def aexecute_deferred(registry, query, context, limit):
     if not query:
         return []
     providers = deferred_providers(registry)
+    # Each provider fails or succeeds on its own; failures are logged and contribute nothing.
     batches = await asyncio.gather(
         *(_provider_hits(ProviderCall(provider, query, context, limit)) for provider in providers)
     )
     hits = [
         hit
         for provider, batch in zip(providers, batches, strict=True)
-        for hit in _provider_results(provider, batch, limit)
+        for hit in _provider_results(provider, batch or [], limit)
     ]
     return rank_deferred(hits, limit)

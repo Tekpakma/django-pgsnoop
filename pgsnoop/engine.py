@@ -5,6 +5,7 @@
 runs on Django's synchronous connection here and on an asyncio connection in `aio`.
 """
 
+import logging
 from collections import Counter, defaultdict
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
@@ -48,6 +49,35 @@ from .types import (
     Tier,
 )
 
+logger = logging.getLogger("pgsnoop")
+
+# Scopes recently seen with more visible rows than the scope-first probe accepts. Skipping
+# the probe for them saves its planning and fallback work; both paths apply the same
+# authorization, so a stale entry only costs speed, never correctness.
+_LARGE_SCOPE_SECONDS = 60.0
+_LARGE_SCOPE_ENTRIES = 4096
+_large_scopes: dict = {}
+
+
+def _known_large_scope(key):
+    if key is None:
+        return False
+    expires = _large_scopes.get(key)
+    if expires is None:
+        return False
+    if expires < monotonic():
+        _large_scopes.pop(key, None)
+        return False
+    return True
+
+
+def _remember_large_scope(key):
+    if key is None:
+        return
+    if len(_large_scopes) >= _LARGE_SCOPE_ENTRIES:
+        _large_scopes.clear()
+    _large_scopes[key] = monotonic() + _LARGE_SCOPE_SECONDS
+
 
 @dataclass(frozen=True, slots=True)
 class Configure:
@@ -60,12 +90,14 @@ class Configure:
 
 @dataclass(frozen=True, slots=True)
 class ProviderCall:
-    """Reply with up to `limit` hits from the provider."""
+    """Reply with up to `limit` hits from the provider, or None when it failed or ran out of time."""
 
     provider: Any
     query: str
     context: SearchContext
     limit: int
+    # time.monotonic() value after which the hits no longer count; None for no limit.
+    deadline: float | None = None
 
 
 _CURRENT_TIMEOUT_MS = (
@@ -153,10 +185,14 @@ class _Budget:
         return None
 
 
+def _valid_score(score):
+    return isinstance(score, (int, float)) and not isinstance(score, bool) and isfinite(score)
+
+
 def _provider_results(provider, hits, limit):
     seen = set()
     for hit in islice(hits, limit):
-        if hit.key in seen or not isfinite(hit.score):
+        if hit.key in seen or not _valid_score(hit.score):
             continue
         seen.add(hit.key)
         yield SearchResult(
@@ -187,9 +223,20 @@ def _inputs(query, limit, options):
     options = options or SearchOptions(**getattr(settings, "PGSNOOP_OPTIONS", {}))
     if type(limit) is not int or not 1 <= limit <= options.max_limit:
         raise ValueError(f"limit must be between 1 and {options.max_limit}.")
-    if len(query) > options.max_query_length or "\x00" in query:
+    if not isinstance(query, str):
+        raise TypeError("The search text must be a string.")
+    if len(query) > options.max_query_length or "\x00" in query or not _encodable(query):
         raise ValueError("Invalid search text length or content.")
     return query.strip(), options
+
+
+def _encodable(text):
+    # Lone surrogates, e.g. from broken JSON escapes, cannot be sent to PostgreSQL.
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 def _matching_rows(match, documents, priority, limit):
@@ -278,7 +325,11 @@ def prepare(registry, query, limit, options, using, models):
     if connections[using].vendor != "postgresql":
         raise RuntimeError("pgsnoop requires PostgreSQL.")
     model_list = registry.indexes if models is None else dict.fromkeys(models)
-    sources = {model: model._base_manager.using(using).all() for model in model_list}
+    unknown = [model for model in model_list if model not in registry.indexes]
+    if unknown:
+        labels = ", ".join(getattr(model, "__name__", repr(model)) for model in unknown)
+        raise ValueError(f"Not registered for search: {labels}.")
+    sources = {model: registry.indexes[model].source_queryset(model, using) for model in model_list}
     return query, options, using, sources
 
 
@@ -395,10 +446,24 @@ class SearchPlan:
     def _scope_keys(self):
         return scope_keys(self.scopes)
 
+    @cached_property
+    def _scope_cache_key(self):
+        keys = self._scope_keys
+        if keys is None:
+            return None
+        key = (self.using, *keys)
+        try:
+            hash(key)
+        except TypeError:
+            return None
+        return key
+
     def _ranked_matches(self, match, limit, *, scope_first=False, optional_timeout_ms=None):
         statement = values_statement(_matching_rows(match, self.authorized, self.priority, limit))
         if statement is None:
             return []
+        if scope_first and _known_large_scope(self._scope_cache_key):
+            self._scope_overflow = True
         keys = self._scope_keys if scope_first and not self._scope_overflow else None
         bounded = None
         if keys is not None:
@@ -412,6 +477,8 @@ class SearchPlan:
         rows = yield from self._fetch(bounded or statement, optional_timeout_ms=optional_timeout_ms)
         if bounded is not None and rows:
             self._scope_overflow, *rows = rows
+            if self._scope_overflow:
+                _remember_large_scope(self._scope_cache_key)
         return rows
 
     def _short_word_prefix(self, match, limit):
@@ -531,7 +598,10 @@ class SearchPlan:
             for provider in providers:
                 if not self._has_time():
                     break
-                hits = yield ProviderCall(provider, query, self.context, remaining)
+                hits = yield ProviderCall(provider, query, self.context, remaining, budget.end)
+                if hits is None:
+                    self.complete = False
+                    continue
                 for result in _provider_results(provider, hits, remaining):
                     candidates[(provider.key, result.object_id)] = result
             ranked = sorted(
@@ -636,8 +706,37 @@ def _perform(operation, connection, messages):
             cursor.execute(*assign)
         return previous
     if isinstance(operation, ProviderCall):
-        return operation.provider.search(operation.query, operation.context, limit=operation.limit)
+        return provider_hits(operation)
     raise TypeError(f"Unknown search operation {operation!r}.")
+
+
+def provider_hits(operation):
+    """A provider's hits. A failure is logged and leaves the search incomplete instead of
+    discarding the database results; hits that arrive after the deadline do not count."""
+    try:
+        hits = list(
+            islice(
+                operation.provider.search(
+                    operation.query, operation.context, limit=operation.limit
+                ),
+                operation.limit,
+            )
+        )
+    except Exception:
+        logger.exception("Search provider %r failed.", operation.provider.key)
+        return None
+    if operation.deadline is not None and monotonic() > operation.deadline:
+        logger.warning(
+            "Search provider %r exceeded the search time budget.", operation.provider.key
+        )
+        return None
+    return hits
+
+
+def in_transaction(connection):
+    """Whether statements on the connection run inside the caller's transaction, also when
+    autocommit is off without an atomic block."""
+    return connection.in_atomic_block or not connection.get_autocommit()
 
 
 def execute(
@@ -680,7 +779,7 @@ def execute(
         include_providers=include_providers,
         hydrate=hydrate,
         embedding=embedding,
-        nested=connection.in_atomic_block,
+        nested=in_transaction(connection),
     )
     if plan.empty:
         return plan.response()
@@ -691,7 +790,8 @@ def run_plan(plan):
     """Run a plan on Django's connection for the plan's alias and return its results."""
     using = plan.using
     connection = connections[using]
-    plan.nested = connection.in_atomic_block
+    # Settings made inside the caller's transaction must be restored before returning.
+    plan.nested = in_transaction(connection)
     # Outside the caller's transaction, each statement carries its settings in one message.
     combined = (
         plan.uses_database
@@ -723,6 +823,12 @@ def deferred_providers(registry):
     return [provider for provider in registry.providers.values() if provider.deferred]
 
 
+def deferred_hits(provider, query, context, limit):
+    """A deferred provider's hits; a failing provider is logged and contributes none."""
+    hits = provider_hits(ProviderCall(provider, query, context, limit))
+    return hits or []
+
+
 def rank_deferred(hits, limit):
     return sorted(hits, key=lambda hit: _sort_key(hit, {}))[:limit]
 
@@ -734,6 +840,8 @@ def execute_deferred(registry, query, context, limit):
     hits = [
         hit
         for provider in deferred_providers(registry)
-        for hit in _provider_results(provider, provider.search(query, context, limit=limit), limit)
+        for hit in _provider_results(
+            provider, deferred_hits(provider, query, context, limit), limit
+        )
     ]
     return rank_deferred(hits, limit)

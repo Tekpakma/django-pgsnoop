@@ -1,4 +1,5 @@
 import json
+import logging
 from dataclasses import dataclass
 from datetime import timedelta
 
@@ -9,6 +10,8 @@ from . import RenderedDocument, SearchRegistry, search
 from .fields import KeywordField
 from .models import OutboxEvent
 from .trigger_sql import DOCUMENT, KEYWORD, document_update_sql, enqueue_sql, literal, vector_sql
+
+logger = logging.getLogger("pgsnoop")
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,6 +146,14 @@ def process_batch(
                         raise RuntimeError("The outbox revision changed during processing.")
             except Exception as error:
                 delay = min(3600, 2 ** min(event.attempts + 1, 12))
+                logger.warning(
+                    "Indexing %s %s failed (attempt %d); retrying in %d s.",
+                    event.content_type,
+                    event.object_id,
+                    event.attempts + 1,
+                    delay,
+                    exc_info=True,
+                )
                 revision.update(
                     attempts=event.attempts + 1,
                     available_at=Now() + timedelta(seconds=delay),

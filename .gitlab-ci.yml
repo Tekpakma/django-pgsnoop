@@ -34,19 +34,15 @@ lint:
     - uvx ruff format --check pgsnoop tests demo
 
 # The integration tests need a real PostgreSQL; each row covers a supported combination.
-test:
+.integration-test:
   extends: .uv
   stage: test
   image: ghcr.io/astral-sh/uv:$UV_VERSION-python$PYTHON_VERSION-trixie-slim
-  parallel:
-    matrix:
-      - { PYTHON_VERSION: "3.11", DJANGO_VERSION: "5.2", POSTGRES_VERSION: "14" }
-      - { PYTHON_VERSION: "3.12", DJANGO_VERSION: "6.0", POSTGRES_VERSION: "16" }
-      - { PYTHON_VERSION: "3.14", DJANGO_VERSION: "6.1", POSTGRES_VERSION: "18" }
   services:
-    - name: postgres:$POSTGRES_VERSION
+    - name: $POSTGRES_IMAGE
       alias: postgres
   variables:
+    POSTGRES_IMAGE: postgres:$POSTGRES_VERSION
     POSTGRES_USER: postgres
     POSTGRES_PASSWORD: pgsnoop
     POSTGRES_DB: pgsnoop
@@ -54,11 +50,30 @@ test:
     PGUSER: postgres
     PGPASSWORD: pgsnoop
     PGDATABASE: pgsnoop
+    EXTRAS: test
   script:
     - uv venv
-    - uv pip install ".[test]" "django~=$DJANGO_VERSION.0"
+    - uv pip install ".[$EXTRAS]" "django~=$DJANGO_VERSION.0"
     - uv run --no-sync python -m django test tests --settings=tests.settings
     - uv run --no-sync python -m django pgsnoop_makemigrations --check --settings=tests.settings
+
+test:
+  extends: .integration-test
+  parallel:
+    matrix:
+      - { PYTHON_VERSION: "3.11", DJANGO_VERSION: "5.2", POSTGRES_VERSION: "14" }
+      - { PYTHON_VERSION: "3.12", DJANGO_VERSION: "6.0", POSTGRES_VERSION: "16" }
+      - { PYTHON_VERSION: "3.14", DJANGO_VERSION: "6.1", POSTGRES_VERSION: "18" }
+
+# Semantic search with the pgvector extension.
+test_vector:
+  extends: .integration-test
+  variables:
+    PYTHON_VERSION: "3.13"
+    DJANGO_VERSION: "6.1"
+    POSTGRES_IMAGE: pgvector/pgvector:pg17
+    PGSNOOP_TEST_VECTOR: "1"
+    EXTRAS: test,vector
 
 demo_browser:
   stage: test

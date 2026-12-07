@@ -59,13 +59,20 @@ async def request_context(info: strawberry.Info) -> SearchContext:
     """
     request = _request(info)
     user = getattr(request, "user", None)
-    if isinstance(user, SimpleLazyObject) and user._wrapped is empty or user is None:
+    if (isinstance(user, SimpleLazyObject) and user._wrapped is empty) or user is None:
         auser = getattr(request, "auser", None)
         user = await auser() if auser is not None else None
     return SearchContext(request=request, attributes={"user": user})
 
 
 ContextFactory = Callable[[strawberry.Info], Awaitable[SearchContext]]
+
+
+def _checked_options(options):
+    reserved = {"query", "limit", "context"} & options.keys()
+    if reserved:
+        raise TypeError(f"{', '.join(sorted(reserved))} are arguments of the field itself.")
+    return options
 
 
 def search_field(
@@ -79,12 +86,45 @@ def search_field(
     """Return an async field with `query` and `limit` arguments. Extra keyword arguments
     such as `hydrate=False` or `include_providers=True` are passed to asearch()."""
     selected = None if models is None else tuple(models)
+    options = _checked_options(options)
 
     async def resolve(info: strawberry.Info, query: str, limit: int = 20) -> list[SearchHit]:
         results = await registry.asearch(
             query=query, context=await context(info), models=selected, limit=limit, **options
         )
         return [SearchHit.from_result(result) for result in results]
+
+    return strawberry.field(resolver=resolve, description=description)
+
+
+@strawberry.type(name="SearchResponse", description="Search hits and whether the search finished.")
+class SearchResponseType:
+    hits: list[SearchHit]
+    complete: bool = strawberry.field(
+        description="False when the time budget ran out or a provider failed, so more hits may exist."
+    )
+
+
+def search_response_field(
+    *,
+    registry: SearchRegistry = search,
+    models: Iterable[type[Model]] | None = None,
+    context: ContextFactory = request_context,
+    description: str = "Search everything the current user may see, with completion status.",
+    **options: Any,
+):
+    """Like `search_field`, returning a `SearchResponse` with `hits` and `complete`."""
+    selected = None if models is None else tuple(models)
+    options = _checked_options(options)
+
+    async def resolve(info: strawberry.Info, query: str, limit: int = 20) -> SearchResponseType:
+        response = await registry.asearch_response(
+            query=query, context=await context(info), models=selected, limit=limit, **options
+        )
+        return SearchResponseType(
+            hits=[SearchHit.from_result(result) for result in response.results],
+            complete=response.complete,
+        )
 
     return strawberry.field(resolver=resolve, description=description)
 

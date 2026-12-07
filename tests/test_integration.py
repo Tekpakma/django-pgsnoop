@@ -9,7 +9,7 @@ from django.test import SimpleTestCase, TestCase, TransactionTestCase
 from pgsnoop import SearchContext, Tier, search
 from pgsnoop.aio import aclose
 from pgsnoop.checks import check_trigger_migrations
-from pgsnoop.contrib.strawberry import request_context, search_field
+from pgsnoop.contrib.strawberry import request_context, search_field, search_response_field
 from pgsnoop.migration_plan import build_migrations, pending_changes
 from pgsnoop.operations import SearchTriggers
 
@@ -54,8 +54,8 @@ class TriggerMigrationPlanTests(SimpleTestCase):
         self.assertNotEqual(operations[0].signature, operations[1].signature)
         self.assertEqual([error.id for error in errors], ["pgsnoop.E005"])
         (migration,) = build_migrations(changes, related, loader=loader)
-        self.assertEqual(migration.name, "0006_search_triggers")
-        self.assertIn(("catalog", "0005_search_triggers"), migration.dependencies)
+        self.assertEqual(migration.name, "0007_search_triggers")
+        self.assertIn(("catalog", "0006_search_triggers"), migration.dependencies)
         self.assertTrue(set(loader.graph.leaf_nodes("pgsnoop")).issubset(migration.dependencies))
 
 
@@ -79,10 +79,14 @@ async def _principal(info):
 @strawberry.type
 class Query:
     search = search_field(context=_principal)
+    search_response = search_response_field(context=_principal)
 
 
 SCHEMA = strawberry.Schema(query=Query)
 QUERY = "query($q: String!) { search(query: $q, limit: 5) { objectId title tier model url } }"
+RESPONSE_QUERY = (
+    "query($q: String!) { searchResponse(query: $q, limit: 5) { complete hits { objectId } } }"
+)
 
 
 class StrawberryTests(TransactionTestCase):
@@ -112,6 +116,18 @@ class StrawberryTests(TransactionTestCase):
                     }
                 ],
             )
+            response = await SCHEMA.execute(
+                RESPONSE_QUERY,
+                variable_values={"q": "harbor crane"},
+                context_value=SimpleNamespace(principal=1),
+            )
+            self.assertIsNone(response.errors)
+            self.assertEqual(
+                response.data["searchResponse"],
+                {"complete": True, "hits": [{"objectId": str(contract.pk)}]},
+            )
+            with self.assertRaisesMessage(TypeError, "limit are arguments of the field itself"):
+                search_field(limit=3)
         finally:
             await aclose()
 
