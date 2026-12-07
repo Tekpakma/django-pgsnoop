@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from django.core.management import call_command
 from django.db import connection, connections, transaction
-from django.test import TransactionTestCase, override_settings
+from django.test import TransactionTestCase, override_settings, tag
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
@@ -274,6 +274,8 @@ class SynchronizationTests(TransactionTestCase):
         self.assertEqual((hit.title, hit.description), ("Current ledger", "Shareable text"))
         self.assertFalse(OutboxEvent.objects.exists())
 
+    # wait_for_lock() needs the writer's backend PID to stay its session's.
+    @tag("direct_connection")
     def test_workers_skip_locked_events_and_concurrent_write_gets_its_own_revision(self):
         original = Article.objects.create(owner=1, name="First draft", body="one")
         second = Article.objects.create(owner=1, name="Second draft", body="two")
@@ -315,6 +317,7 @@ class SynchronizationTests(TransactionTestCase):
         self.assertEqual(process_batch().processed, 1)
         self.assertEqual(find("Revised draft")[0].object_id, str(original.pk))
 
+    @tag("direct_connection")
     def test_related_and_root_writes_do_not_lose_concurrent_changes(self):
         country = Country.objects.create(name="Nepal")
         began, release, update_ready = Event(), Event(), Event()
