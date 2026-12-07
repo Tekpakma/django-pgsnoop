@@ -1,11 +1,13 @@
 import json
 
+from django.core.management.base import CommandError
 from django.core.serializers.json import DjangoJSONEncoder
 from django.db.models import Count, Min, Q
 from django.db.models.functions import Now
 
 from pgsnoop.management.base import IndexCommand
 from pgsnoop.models import OutboxEvent, RelatedEvent, SearchDocument
+from pgsnoop.outbox import lag
 
 
 def _seconds(age):
@@ -18,6 +20,13 @@ class Command(IndexCommand):
     def add_arguments(self, parser):
         super().add_arguments(parser)
         parser.add_argument("--json", action="store_true", help="Print a JSON report.")
+        parser.add_argument(
+            "--max-lag",
+            type=float,
+            default=None,
+            metavar="SECONDS",
+            help="Exit with status 1 when the oldest due outbox work is older than this.",
+        )
 
     def handle(self, *args, **options):
         using = options["database"]
@@ -62,3 +71,9 @@ class Command(IndexCommand):
                 )
         if options["json"]:
             self.stdout.write(json.dumps(report, cls=DjangoJSONEncoder, sort_keys=True))
+        if options["max_lag"] is not None:
+            oldest = lag(using=using, content_types=set(report)).oldest_seconds
+            if oldest is not None and oldest > options["max_lag"]:
+                raise CommandError(
+                    f"Outbox lag {oldest:.0f} s exceeds --max-lag {options['max_lag']:g} s."
+                )

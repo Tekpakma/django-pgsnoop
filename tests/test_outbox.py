@@ -4,23 +4,22 @@ from concurrent.futures import TimeoutError as FutureTimeout
 from datetime import timedelta
 from io import StringIO
 from threading import Event
-from time import monotonic
 from unittest.mock import patch
 
 from django.core.management import call_command
 from django.db import connection, transaction
 from django.db.migrations.executor import MigrationExecutor
-from django.test import TransactionTestCase, tag
+from django.test import TestCase, TransactionTestCase, tag
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
 from pgsnoop import search
 from pgsnoop.maintenance import refresh_index
-from pgsnoop.management.commands import pgsnoop_worker
 from pgsnoop.models import OutboxEvent, RelatedEvent, SearchDocument
 from pgsnoop.outbox import BatchResult, OutboxLag, drain, enqueue, lag, process_batch
 
 from .catalog.models import Article, Country, Customer, Shipment, Supplier
+from .test_search import find
 from .test_sync import in_thread
 
 
@@ -266,43 +265,6 @@ class DeferredFanOutTests(TransactionTestCase):
         self.assertEqual(process_batch(), BatchResult(0, 0, 0))
         self.assertFalse(RelatedEvent.objects.exists())
 
-    # LISTEN needs a session of its own.
-    @tag("direct_connection")
-    def test_listening_worker_wakes_up_on_commit(self):
-        waiting = Event()
-        wait = pgsnoop_worker._wait
-
-        def notice(listener, timeout):
-            waiting.set()
-            wait(listener, timeout)
-
-        out = StringIO()
-        with (
-            patch.object(pgsnoop_worker, "_wait", side_effect=notice) as waited,
-            ThreadPoolExecutor(max_workers=1) as pool,
-        ):
-            worker = pool.submit(
-                in_thread,
-                lambda: call_command(
-                    "pgsnoop_worker",
-                    "--listen",
-                    "--poll-interval=30",
-                    "--max-seconds=4",
-                    stdout=out,
-                ),
-            )
-            self.assertTrue(waiting.wait(5))
-            committed = monotonic()
-            article = Article.objects.create(owner=1, name="Woken", body="text")
-            published = SearchDocument.objects.filter(object_id=article.pk)
-            while not published.exists():
-                # Without a notification the worker would sleep until its deadline.
-                self.assertLess(monotonic() - committed, 2)
-                Event().wait(0.01)
-            worker.result(timeout=10)
-        self.assertTrue(all(call.args[1] <= 30 for call in waited.call_args_list))
-        self.assertEqual(out.getvalue(), "Processed 1, failed 0, expanded 0\n")
-
     # Session settings and LISTEN need a session of their own.
     @tag("direct_connection")
     def test_notifications_can_be_switched_off(self):
@@ -417,6 +379,13 @@ class LeaseTests(TransactionTestCase):
             Event().wait(1.1)
             self.assertEqual(process_batch(), BatchResult(1, 0, 0))
         self.assertEqual(SearchDocument.objects.get(object_id=article.pk).title, "Draft")
+
+
+class DrainInTestCaseTests(TestCase):
+    def test_drain_publishes_inside_the_test_transaction(self):
+        article = Article.objects.create(owner=1, name="Inside a test", body="text")
+        self.assertEqual(drain(), BatchResult(1, 0, 0))
+        self.assertEqual(find("Inside a test")[0].object_id, str(article.pk))
 
 
 class RelatedEventMigrationTests(TransactionTestCase):

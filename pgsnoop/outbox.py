@@ -344,12 +344,19 @@ def drain(
             return BatchResult(processed, failed, expanded, superseded)
 
 
-def lag(*, using: str = DEFAULT_DB_ALIAS, registry: SearchRegistry = search) -> OutboxLag:
-    """Report how far the outbox indexes lag behind their sources, for monitoring."""
+def lag(
+    *,
+    using: str = DEFAULT_DB_ALIAS,
+    registry: SearchRegistry = search,
+    content_types: set[str] | None = None,
+) -> OutboxLag:
+    """Report how far the outbox indexes, or those of `content_types`, lag behind their
+    sources, for monitoring."""
     labels = [
         model._meta.label_lower
         for model, index in registry.indexes.items()
         if index.synchronization == "outbox"
+        and (content_types is None or model._meta.label_lower in content_types)
     ]
     with connections[using].cursor() as cursor:
         cursor.execute(
