@@ -1,9 +1,11 @@
 import json
 import logging
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import timedelta
 
 from django.db import DEFAULT_DB_ALIAS, connections, transaction
+from django.db.models import Model
 from django.db.models.functions import Now
 
 from . import RenderedDocument, SearchRegistry, search
@@ -20,7 +22,9 @@ class BatchResult:
     failed: int
 
 
-def enqueue(model, object_ids, *, using=DEFAULT_DB_ALIAS):
+def enqueue(
+    model: type[Model], object_ids: Iterable[object], *, using: str = DEFAULT_DB_ALIAS
+) -> None:
     """Capture a bounded set of IDs on the same connection as the source mutation."""
     ids = list({str(pk) for pk in object_ids})
     if ids:

@@ -1,12 +1,13 @@
 from dataclasses import dataclass
 
 from django.db import DEFAULT_DB_ALIAS, connections, transaction
-from django.db.models import Exists, OuterRef, TextField
+from django.db.models import Exists, Model, OuterRef, TextField
 from django.db.models.functions import Cast
 
 from .indexing import definition
 from .models import OutboxEvent, SearchDocument
 from .outbox import enqueue
+from .registry import SearchIndex
 from .trigger_sql import RELATION_LOCK, names, quote
 
 
@@ -31,7 +32,14 @@ def _pages(queryset, key, batch_size):
         last = ids[-1]
 
 
-def refresh_index(model, index, *, using=DEFAULT_DB_ALIAS, batch_size=500, full=False):
+def refresh_index(
+    model: type[Model],
+    index: SearchIndex,
+    *,
+    using: str = DEFAULT_DB_ALIAS,
+    batch_size: int = 500,
+    full: bool = False,
+) -> RefreshResult:
     """Repair missing, obsolete and orphaned entries, or refresh every live document."""
     if not 1 <= batch_size <= 10000:
         raise ValueError("batch_size must be between 1 and 10000.")

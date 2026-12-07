@@ -104,7 +104,7 @@ def sync_function(spec, connection):
     weights = []
     keywords = []
     projections = []
-    metadata = []
+    metadata: list[str] = []
     for number, column in enumerate(spec.columns):
         source_alias = aliases.get(column.relation, "root")
         alias = f"field_{number}"
@@ -333,7 +333,7 @@ def trigger_migration(model, index, *, using=DEFAULT_DB_ALIAS):
     connection = _postgresql_types(connections[using])
     prefix = names(model)
     root = table(model._meta.db_table)
-    related = {}
+    related: dict[str, list[str]] = {}
     for path, relation in spec.relations.items():
         related.setdefault(table(relation.related_model._meta.db_table), []).append(path)
     forward, reverse, triggers = [], [], []

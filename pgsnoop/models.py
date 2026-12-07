@@ -1,3 +1,5 @@
+from typing import cast
+
 from django.contrib.postgres.indexes import GinIndex
 from django.contrib.postgres.lookups import TrigramStrictWordSimilar, TrigramWordSimilar
 from django.contrib.postgres.search import SearchVectorField
@@ -70,5 +72,6 @@ class OutboxEvent(models.Model):
         indexes = [models.Index(fields=["available_at", "id"], name="pgsnoop_event_due")]
 
 
-SearchDocument._meta.get_field("searchable_text").register_lookup(TrigramWordSimilar)
-SearchDocument._meta.get_field("searchable_text").register_lookup(TrigramStrictWordSimilar)
+searchable_text = cast(models.TextField, SearchDocument._meta.get_field("searchable_text"))
+searchable_text.register_lookup(TrigramWordSimilar)
+searchable_text.register_lookup(TrigramStrictWordSimilar)

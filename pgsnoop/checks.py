@@ -48,7 +48,9 @@ def check_database(app_configs, **kwargs):
         if alias != search_alias and not router.allow_migrate_model(alias, SearchDocument):
             continue
         connection = connections[alias]
-        if connection.vendor != "postgresql" or connection.pg_version < 140000:
+        # pg_version exists on PostgreSQL connections only; the vendor check comes first.
+        version = getattr(connection, "pg_version", 0)
+        if connection.vendor != "postgresql" or version < 140000:
             errors.append(Error(f"{alias} requires PostgreSQL 14 or newer.", id="pgsnoop.E002"))
             continue
         with connection.cursor() as cursor:

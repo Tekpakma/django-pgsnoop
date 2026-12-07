@@ -1,6 +1,7 @@
 """Validate declarative rules and resolve them to concrete database columns."""
 
 from dataclasses import dataclass
+from typing import Any
 
 from django.db import models
 
@@ -40,7 +41,7 @@ def parent(path: str) -> str | None:
 
 
 def _relations(model, index):
-    relations = {}
+    relations: dict[str, models.ForeignKey] = {}
     for name in index.dependencies:
         parts = name.split("__")
         if len(parts) > MAX_RELATION_DEPTH:
@@ -51,7 +52,7 @@ def _relations(model, index):
             if (
                 not isinstance(relation, models.ForeignKey)
                 or not relation.concrete
-                or not relation.db_constraint
+                or not relation.db_constraint  # type: ignore[attr-defined]
                 or relation.related_model is model
                 or relation.related_model is opts.model
                 or relation.related_model._meta.proxy
@@ -96,7 +97,8 @@ def definition(model: type[models.Model], index: SearchIndex) -> Definition:
     relations = _relations(model, index)
 
     columns = []
-    for name, field in {**fields, **stored}.items():
+    declared: dict[str, TextField | StoredField] = {**fields, **stored}
+    for name, field in declared.items():
         path = field.source.split("__")
         relation_name = "__".join(path[:-1]) or None
         if relation_name is not None and relation_name not in relations:
@@ -104,7 +106,8 @@ def definition(model: type[models.Model], index: SearchIndex) -> Definition:
         if index.synchronization == "outbox":
             continue
         opts_for_field = relations[relation_name].related_model._meta if relation_name else opts
-        source = opts_for_field.pk if path[-1] == "pk" else opts_for_field.get_field(path[-1])
+        # Reverse relations have no column and fail the concrete check below.
+        source: Any = opts_for_field.pk if path[-1] == "pk" else opts_for_field.get_field(path[-1])
         if not source.concrete or (source.is_relation and path[-1] != source.attname):
             raise ValueError(f"{field.source!r} must resolve to a scalar database column.")
         target = source.target_field if source.is_relation else source

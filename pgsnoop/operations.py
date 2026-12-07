@@ -65,11 +65,11 @@ class SearchTriggers(RunSQL):
 
     def database_forwards(self, app_label, schema_editor, from_state, to_state):
         if self._allowed(app_label, schema_editor):
-            self._run_sql(schema_editor, self.sql)
+            self._run_sql(schema_editor, self.sql)  # type: ignore[attr-defined]
 
     def database_backwards(self, app_label, schema_editor, from_state, to_state):
         if self._allowed(app_label, schema_editor):
-            self._run_sql(schema_editor, self.reverse_sql)
+            self._run_sql(schema_editor, self.reverse_sql)  # type: ignore[attr-defined]
 
     def describe(self):
         action = "Install" if self.install else "Remove"

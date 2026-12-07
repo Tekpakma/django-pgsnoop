@@ -55,7 +55,8 @@ def pending_changes(*, registry=search, using=DEFAULT_DB_ALIAS, loader=None):
     """Return ({app_label: operations}, {app_label: related app labels}) still to migrate."""
     loader = loader or MigrationLoader(None, ignore_no_migrations=True)
     current = installed_triggers(loader)
-    changes, related = defaultdict(list), defaultdict(set)
+    changes: defaultdict[str, list] = defaultdict(list)
+    related: defaultdict[str, set[str]] = defaultdict(set)
     registered = set()
     for model, index in sorted(registry.indexes.items(), key=lambda item: item[0]._meta.label):
         label, app_label = model._meta.label_lower, model._meta.app_label

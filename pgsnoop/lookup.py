@@ -38,7 +38,7 @@ def _references(registry, references):
         if number > MAX_REFERENCES:
             raise ValueError(f"Look up at most {MAX_REFERENCES} references at once.")
         model = labels.get(model.lower()) if isinstance(model, str) else model
-        if model not in registry.indexes:
+        if model is None or model not in registry.indexes:
             continue
         key = (model._meta.label_lower, str(object_id))
         if key not in order:

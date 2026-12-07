@@ -180,7 +180,7 @@ async def _pool(alias):
     return entry[0]
 
 
-async def aclose():
+async def aclose() -> None:
     """Close the pools opened on the running event loop, for example at ASGI shutdown."""
     entries = _pools.pop(asyncio.get_running_loop(), {})
     await asyncio.gather(*(closer.aclose() for _, closer in entries.values()))

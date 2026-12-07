@@ -16,7 +16,7 @@ _ORDER_BY = ", ".join(
 
 def scope_keys(scopes) -> tuple[str, tuple] | None:
     branches = []
-    params = []
+    params: list[object] = []
     for model, (_, scope) in scopes.items():
         query = scope.query
         if _needs_membership(query) or query.select_for_update or query.distinct:

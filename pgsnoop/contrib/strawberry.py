@@ -14,7 +14,7 @@ policies as ``context.attributes["user"]``.
 """
 
 from collections.abc import Awaitable, Callable, Iterable
-from typing import Any
+from typing import Any, cast
 
 import strawberry
 from django.db.models import Model
@@ -40,7 +40,19 @@ class SearchHit:
 
     @classmethod
     def from_result(cls, result: SearchResult) -> "SearchHit":
-        return cls(**result.as_dict())
+        data = result.as_dict()
+        return cls(
+            object_id=data["object_id"],
+            title=data["title"],
+            description=data["description"],
+            group=data["group"],
+            tier=data["tier"],
+            score=data["score"],
+            model=data["model"],
+            provider=data["provider"],
+            url=data["url"],
+            metadata=cast(JSON, data["metadata"]),
+        )
 
 
 def _request(info):
