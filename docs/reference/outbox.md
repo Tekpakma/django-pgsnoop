@@ -5,7 +5,10 @@
       members:
         - enqueue
         - process_batch
+        - drain
         - BatchResult
+        - lag
+        - OutboxLag
 
 ::: pgsnoop.aio
     options:

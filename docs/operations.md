@@ -41,16 +41,27 @@ Run the worker and reconciliation from cron, a process supervisor, or a schedule
 
 ```sh
 python manage.py pgsnoop_worker --batch-size 100 --batches 10
+python manage.py pgsnoop_worker --listen --poll-interval 10
 python manage.py pgsnoop_inspect
 python manage.py pgsnoop_reconcile
 python manage.py pgsnoop_rebuild customers.Customer
 ```
 
+Without `--listen`, the worker processes up to `--batches` batches and exits, which suits cron. With `--listen`, it keeps running: it drains the queue, then waits for a notification on the `pgsnoop_outbox` channel, which every write to an outbox index sends when its transaction commits. PostgreSQL sends it once per transaction. `--poll-interval` bounds the wait, so retries become due and work is found even without a notification. `--max-seconds` stops either mode after that long, for example to restart a listening worker from cron every few minutes. LISTEN needs a session of its own: behind PgBouncer in transaction mode, point the worker at a direct connection or rely on the poll interval. Several workers can run at once.
+
+To run the worker from another scheduler, call `pgsnoop.outbox.drain()` outside a transaction. It processes batches until nothing is due or `max_seconds` have passed and returns the totals as a `BatchResult`.
+
+```python
+from pgsnoop.outbox import drain
+
+result = drain(max_seconds=50, batch_size=100)
+```
+
 Reconciliation repairs missing, obsolete, and orphaned documents in batches. Use `pgsnoop_reconcile --full` to refresh existing same-version documents after suspected drift. Rebuild refreshes the selected indexes in place and drains due outbox work up to the captured queue boundary. A rebuild can temporarily hide Python documents that are awaiting refresh. Inspection reports versions, backlog, and retry counts.
 
-Run maintenance outside an existing transaction, on a connection with READ COMMITTED isolation. Reconcile after a trigger-disabled or `TRUNCATE` import, or rebuild if it may have changed existing documents, see [Indexing](indexing.md#limits).
+Run maintenance outside an existing transaction, on a connection with READ COMMITTED isolation. For trigger indexes with dependencies, maintenance takes the same lock as related writes; for outbox indexes it only queues events. Reconcile after a trigger-disabled or `TRUNCATE` import, or rebuild if it may have changed existing documents, see [Indexing](indexing.md#limits).
 
-`pgsnoop_inspect --json` reports, per model, `expected_version`, document counts by schema `versions`, and the outbox `pending`, `due` and `failed` counts, `next_attempt`, and `oldest_pending_age_seconds`. The [technical README](https://github.com/Tekpakma/django-pgsnoop/blob/main/TECHNICAL.md#index-writes-and-maintenance) explains how to alert on the queue age.
+`pgsnoop_inspect --json` reports, per model, `expected_version`, document counts by schema `versions`, and the outbox `pending`, `due` and `failed` counts, `next_attempt`, `oldest_pending_age_seconds`, the `related_pending` changes not yet expanded and `oldest_related_age_seconds`. [Observability](observability.md#indexing-lag) describes `pgsnoop.outbox.lag()` for metrics. The [technical README](https://github.com/Tekpakma/django-pgsnoop/blob/main/TECHNICAL.md#index-writes-and-maintenance) explains how to alert on the queue age.
 
 ## Changing an index
 
@@ -70,7 +81,7 @@ All commands that take `app.Model` labels act on every registered index when non
 | --- | --- |
 | `pgsnoop_makemigrations` | `[app_label ...]`, `--name` (migration name suffix, default `search_triggers`), `--check` (exit with status 1 if migrations are missing), `--dry-run` (show changes only), `--database` (alias whose settings name the tables) |
 | `pgsnoop_sql` | `[app.Model ...]`, `--database`. Prints frozen `RunSQL` operations to copy into an explicit migration. |
-| `pgsnoop_worker` | `[app.Model ...]`, `--batch-size` (1–1000, default 100), `--batches` (1–10000, default 10), `--database`. Processes due Python indexing revisions; safe to run from cron or concurrently. |
+| `pgsnoop_worker` | `[app.Model ...]`, `--batch-size` (1–1000, default 100), `--batches` (1–10000, default 10; without `--listen`), `--listen` (keep running and wake up on notifications), `--poll-interval` (seconds, default 10; the longest wait with `--listen`), `--max-seconds` (stop after this long), `--database`. Processes due Python indexing revisions; safe to run from cron or concurrently. |
 | `pgsnoop_inspect` | `[app.Model ...]`, `--json`, `--database` |
 | `pgsnoop_reconcile` | `[app.Model ...]`, `--batch-size` (1–10000, default 500), `--full`, `--database` |
 | `pgsnoop_rebuild` | `[app.Model ...]`, `--batch-size` (default 500), `--database`. Always refreshes all documents and then drains due outbox revisions of the selected indexes. |

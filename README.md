@@ -4,7 +4,7 @@ Unified search for Django models, pages, and actions using PostgreSQL. Search ap
 
 - **Authorization before ranking.** Each index's policy is a Django queryset, compiled into the search SQL, so limits and scores only see what the user may see. Access changes take effect on the next search.
 - **One ranked list across models.** Exact and prefix identifiers, titles, weighted full text and trigram typo matching, in strict tiers, plus page, action and AI providers.
-- **Consistent index.** PostgreSQL statement triggers update the index in the same transaction as every write, including bulk writes and raw SQL, or a Python outbox renders documents that need Python logic.
+- **Consistent index.** PostgreSQL statement triggers capture every write, including bulk writes and raw SQL. They either update the index in the same transaction, or queue the change in a PostgreSQL outbox that a worker renders after commit, so writes do no indexing work.
 - **Bounded latency.** A database time budget per search, with a completion flag when the budget runs out.
 - **Sync and async.** `search()` for Django views, native psycopg async search for ASGI views, and Strawberry GraphQL fields.
 

@@ -59,11 +59,15 @@ The engine applies a configurable SQL budget, 100 ms by default, using transacti
 flowchart LR
     A[Source or declared related table changes] --> B[PostgreSQL statement trigger]
     B -->|SQL projection| C[Update or delete documents and keywords]
-    B -->|Python projection| D[Upsert outbox event and advance revision]
+    B -->|Python projection, root row| D[Upsert outbox event and advance revision]
+    B -->|Python projection, related row| R[Append related key and path]
     C --> E[Source transaction commits]
     D --> E
+    R --> E
     E --> F[SQL documents visible to eligible searches]
     E --> G[Pending Python documents omitted from search]
+    E --> X[Worker expands related keys to root events in committed data]
+    X --> G
     G --> H[Worker claims due events with SKIP LOCKED]
     H --> I[Render current source state]
     I -->|Success| J[Publish projection and acknowledge revision atomically]
@@ -72,9 +76,39 @@ flowchart LR
     J --> F
 ```
 
-SQL triggers process changed rows through transition tables, so Django bulk updates and ordinary raw SQL writes follow the same path. For declared forward relations, triggers refresh referencing documents. Related-table writes use transaction-level advisory locking under `READ COMMITTED`, which protects projection correctness and can serialize concurrent writes. A rollback undoes both source and index changes. Trigger-disabled imports and `TRUNCATE` require maintenance afterwards. [PostgreSQL transaction isolation](https://www.postgresql.org/docs/15/transaction-iso.html)
+SQL triggers process changed rows through transition tables, so Django bulk updates and ordinary raw SQL writes follow the same path. For declared forward relations, trigger-mode indexes refresh referencing documents inside the write. Their related-table writes use transaction-level advisory locking under `READ COMMITTED`, which protects projection correctness and serializes concurrent writes to all participating tables. A rollback undoes both source and index changes. Trigger-disabled imports and `TRUNCATE` require maintenance afterwards. [PostgreSQL transaction isolation](https://www.postgresql.org/docs/15/transaction-iso.html)
 
-For Python projections, one pending event per model and object is captured in the source transaction. A worker locks due events, renders current state, and acknowledges the claimed revision in the same transaction that publishes the document. Failed events back off up to an hour. A worker crash rolls back uncommitted changes so another worker can claim that work. Until the event clears, search and by-reference lookup omit the dirty document. Keep renderers local and side-effect-free while locks are held.
+For Python projections, one pending event per model and object is captured in the source transaction. A worker locks due events, renders current state, and acknowledges the claimed revision in the same transaction that publishes the document. Failed events back off up to an hour. A worker crash rolls back uncommitted changes so another worker can claim that work. Until the event clears, search and by-reference lookup omit the dirty document. Keep renderers local and side-effect-free while locks are held. Every enqueue sends a `pgsnoop_outbox` notification that PostgreSQL delivers at commit, once per transaction, so a listening worker starts within milliseconds instead of a poll interval.
+
+### Deferred fan-out without locks
+
+Outbox triggers on a related table do not join to roots. An update that changes a related row, compared by its whole-row text, or a delete appends `(index, path, key)` to `pgsnoop_relatedevent`, where the path ends at that table and the key is the value of the column the path's foreign key references. The table has no unique constraint, so concurrent writers never wait on each other's queue rows or on a worker. Before rendering, `process_batch()` runs one statement per index and path:
+
+```sql
+WITH claimed AS (
+    DELETE FROM pgsnoop_relatedevent WHERE id IN (
+        SELECT id FROM pgsnoop_relatedevent WHERE content_type = ... AND relation = ...
+        ORDER BY id LIMIT 1000 FOR UPDATE SKIP LOCKED)
+    RETURNING object_id
+), queued AS (
+    INSERT INTO pgsnoop_outboxevent ...
+    SELECT DISTINCT root.id::text FROM root_table root JOIN hop_1 ... 
+    WHERE hop_n.fk IN (SELECT object_id::key_type FROM claimed)
+    ON CONFLICT (content_type, object_id) DO UPDATE SET revision = revision + 1, ...
+    RETURNING 1
+)
+SELECT (SELECT count(*) FROM claimed), (SELECT count(*) FROM queued);
+```
+
+The global lock in trigger mode prevents this interleaving: transaction A inserts a root that references P and has not committed, transaction B updates P and commits, then A commits. In trigger mode B's join cannot see A's root, so without the lock A's document would keep P's old value. In outbox mode the document converges without a lock:
+
+1. **Each write queues its own event, visible only after it commits.** A root insert, update or delete queues the root. A change to a row on a path, including its foreign key to the next hop, queues the row's key for that path, and so does its deletion. Inserting a related row queues nothing: a root reaches a row only through a foreign key on the path, writing that foreign key queues an event, and foreign key constraints, checked at commit, keep committed rows from referencing missing ones. A key deleted and inserted again in one transaction, which deferred constraints allow, is covered by the delete's event.
+2. **Expansion reads the commit that queued the event.** All parts of the expansion statement share one snapshot. A claimed event is in that snapshot, so the transaction that queued it committed before it, and the joins see that transaction's changes together with every root and hop committed by then.
+3. **Rendering reads at least that much.** The worker commits the root events and claims them in later statements; under READ COMMITTED each statement reads a newer snapshot. A new revision of an event being rendered waits for that worker's row lock and queues the root again, so renders of one root are ordered and the last one reads the newest committed state.
+
+Let T be the last committed transaction that changed root r or a row on r's paths, including a foreign key. After T commits, r's paths and the rows on them no longer change. If T changed r itself, r's event is rendered after T. If T changed a related row x, the expansion of x's event runs after T, finds r through the final paths, and queues r. Either way the last render of r reads the final state. In the interleaving above, B's event is expanded after B commits: if A has committed by then, the expansion finds A's root; if not, A's own root event is rendered after A commits, which is after B. Repointing an intermediate foreign key changes that hop's row and queues its key, and the expansion follows the new path. A root's own foreign key is a root change. A key that changes together with its references queues both old and new keys. Writers can use any isolation level, since only the worker reads across tables.
+
+The cost is lag. A related change keeps the previous document visible until the worker expands it; afterwards the document is hidden until republished. Authorization is evaluated on live data at query time, so the lag never shows an object to a user who may not see it. On a loopback PostgreSQL 19 server with 10,000 roots per related row, a trigger-mode rename took 822 ms and the global lock; the same fan-out through the rc1 outbox took 127 ms and the lock; the deferred outbox took 2.0 ms and no lock. The worker expanded the change into 10,000 root events in 219 ms and rendered them in 49 s. A second writer to the related table waited 1,039 ms behind a transaction that held its related write open for a second in trigger mode, and 2 ms in outbox mode.
 
 Generated trigger migrations freeze the SQL and declare table dependencies. Generate and review them alongside changes to registrations, then apply them through `migrate` for both a fresh installation and an upgrade. Run the same migration check in CI. Keep PostgreSQL's search path consistent and limited to trusted schemas.
 
@@ -82,7 +116,7 @@ Generated trigger migrations freeze the SQL and declare table dependencies. Gene
 | --- | --- |
 | `pgsnoop_makemigrations --check` | Verify trigger migration coverage in CI. |
 | `check --deploy --database default` | Inspect deployed trigger and extension configuration. |
-| `pgsnoop_worker` | Drain due Python indexing events in bounded batches. |
+| `pgsnoop_worker` | Drain due Python indexing events in bounded batches, or keep running with `--listen` and wake up on commit notifications. |
 | `pgsnoop_inspect --json` | Report projection versions, pending and due counts, retries, next attempt, and oldest pending age in seconds per model. |
 | `pgsnoop_reconcile` | Repair missing, obsolete and orphaned projections. Use `--full` to refresh existing same-version rows too. |
 | `pgsnoop_rebuild app.Model` | Regenerate a selected index after a projection change or import. |

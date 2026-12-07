@@ -17,7 +17,7 @@ SemVer covers these interfaces. A 1.x release does not remove or rename them, ch
 | Strawberry | `search_field()`, `search_response_field()`, `deferred_search_field()`, and `request_context()` in `pgsnoop.contrib.strawberry`, and the GraphQL types and fields they produce: `SearchResult` and `SearchResponse`. New GraphQL fields may be added in minor releases. |
 | Async | `pgsnoop.aio.aclose()`. |
 | Observability | `pgsnoop.observability.search_completed`, `SearchStats` and its fields, and the span names and attribute keys. Minor releases may add fields and attributes; the number of statements a search runs is not stable. |
-| Outbox | `pgsnoop.outbox.enqueue()`, `pgsnoop.outbox.process_batch()`, and its `BatchResult`. |
+| Outbox | `pgsnoop.outbox.enqueue()`, `process_batch()`, `drain()`, and their `BatchResult`, and `lag()` with its `OutboxLag`. |
 | Semantic search | The `pgsnoop.vector` app, `pgsnoop.vector.strategies.SemanticMatch`, and `store_embedding()`. |
 | Settings | `PGSNOOP_SEARCH_ALIAS`, `PGSNOOP_OPTIONS`, `PGSNOOP_LOOKUP_TIMEOUT_MS`, `PGSNOOP_ASYNC_POOL`, and `PGSNOOP_ASYNC_MODE`, with their documented keys and defaults. |
 | Commands | `pgsnoop_makemigrations`, `pgsnoop_sql`, `pgsnoop_worker`, `pgsnoop_inspect`, `pgsnoop_reconcile`, and `pgsnoop_rebuild`, with their documented arguments and options, exit status, and the keys of `pgsnoop_inspect --json`. Human-readable output may change. |
@@ -43,7 +43,7 @@ These may change in any release without notice:
 - Names that start with an underscore, in any module.
 - Modules and objects not listed above, including `pgsnoop.engine`, `pgsnoop.aio` apart from `aclose()`, `pgsnoop.authorization`, `pgsnoop.lookup`, `pgsnoop.scope_first`, `pgsnoop.statements`, `pgsnoop.trigger_sql`, `pgsnoop.indexing`, `pgsnoop.migration_plan`, `pgsnoop.checks`, and `pgsnoop.maintenance`. Use the management commands for maintenance.
 - The trigger function names and SQL text inside the generated migrations.
-- The layout of the document, keyword, outbox and embedding tables (`SearchDocument`, `SearchKeyword`, `OutboxEvent`, `SearchEmbedding`). They change only through migrations shipped with pgsnoop. Do not query or write them directly.
+- The layout of the document, keyword, outbox and embedding tables (`SearchDocument`, `SearchKeyword`, `OutboxEvent`, `RelatedEvent`, `SearchEmbedding`). They change only through migrations shipped with pgsnoop. Do not query or write them directly.
 - Log messages on the `pgsnoop` logger. The logger name is stable.
 - The demo, the test suite and the benchmark tools.
 

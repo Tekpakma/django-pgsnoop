@@ -1,6 +1,6 @@
 # Indexing
 
-Each registered model is projected into a central PostgreSQL document table. Index updates run in the source transaction through SQL triggers, or are captured in a PostgreSQL outbox for Python processing.
+Each registered model is projected into a central PostgreSQL document table. Index updates run in the source transaction through SQL triggers, or are queued in a PostgreSQL outbox and rendered by workers after commit.
 
 ## Index declaration
 
@@ -35,7 +35,19 @@ A `StoredField` is not searched. Its value is returned in each result’s `metad
 
 ### Dependencies
 
-`dependencies` lists forward foreign key paths of up to six hops, such as `"country__region"`, and fields read through the path or any of its prefixes. Triggers on every table along the path keep the documents current when a related row changes or is repointed.
+`dependencies` lists forward foreign key paths of up to six hops, such as `"country__region"`, and fields read through the path or any of its prefixes. Triggers on every table along the path keep the documents current when a related row changes or is repointed: synchronously with `synchronization = "trigger"`, through the worker with `"outbox"`.
+
+### Trigger or outbox
+
+| | `"trigger"` | `"outbox"` |
+| --- | --- | --- |
+| Rendering | SQL, in the writing transaction | Python `render()`, by a worker after commit |
+| Search after a write | Current at commit | Lags until the worker has run |
+| Cost of a write | Renders every affected document, including all roots that reach a changed related row | Appends one queue row per changed row; no rendering |
+| Locks with `dependencies` | One exclusive advisory lock for all writes to participating tables, held until commit | None |
+| Writer isolation level | READ COMMITTED for related writes | Any |
+
+Trigger mode blocks writes: a write renders documents before it returns, and with dependencies every write to a participating table waits for every other one until it commits. Renaming a country that 10,000 customers reference re-renders 10,000 documents inside the `UPDATE`. Outbox mode does no indexing work in the write and takes no lock for it: a write only upserts or appends queue rows, and the index lags instead. Authorization is evaluated on live data at query time in both modes, so a lagging index never shows an object to a user who may not see it. It can show an object's previous field values until the worker catches up.
 
 ## SQL triggers
 
@@ -43,7 +55,7 @@ The default `synchronization = "trigger"` projects fields from scalar columns, i
 
 The document table has a B-tree title key, a GIN search vector, and a trigram GIN index. A companion keyword table indexes normalized identifiers independently and supports both equality and prefix scans with a single B-tree pattern index. Normalization uses PostgreSQL lowercasing. The title and keyword keys store up to 512 characters, queries accept up to 511, and each declared field contributes up to 4,096 characters to the vector. The trigram text contains the first 16,384 characters of the combined fields.
 
-Related-table triggers refresh roots that refer to the old or new related key. Writes to tables participating in these dependencies acquire the same exclusive transaction-level advisory lock. Updates acquire it only when the statement assigns a projected column, a foreign key in `dependencies`, or a key referenced by one. This serializes related writes and prevents a concurrent insert or repoint from missing a related update. These writes and maintenance use READ COMMITTED. Keep transactions short, and prefer direct fields or a different projection if this write contention is significant.
+Related-table triggers refresh roots that refer to the old or new related key, in the writing transaction. Writes to tables participating in these dependencies acquire the same exclusive transaction-level advisory lock. Updates acquire it only when the statement assigns a projected column, a foreign key in `dependencies`, or a key referenced by one. This serializes related writes and prevents a concurrent insert or repoint from missing a related update. These writes and maintenance use READ COMMITTED. Keep transactions short. If this write contention or the synchronous fan-out is significant, use the outbox, which needs neither.
 
 Update triggers refresh only rows whose projected values changed, compared by their text representation. Writes to other columns, such as status or timestamp updates from `QuerySet.update()`, leave documents and keywords untouched. Keyword rows are updated by difference, so unchanged identifiers are not rewritten.
 
@@ -75,7 +87,13 @@ class ArticleSearch(SearchIndex[Article]):
         )
 ```
 
-Source triggers deduplicate events per object and increment their revisions. A pending event hides any existing document until the new projection is published. Workers claim due batches with `FOR UPDATE SKIP LOCKED`, publish and acknowledge the claimed revision atomically, and retry failures with exponential backoff capped at an hour. Each failure is logged with its traceback on the `pgsnoop` logger; the event keeps only the exception type. Reconciliation leaves queued events and their backoff alone. A crash rolls back the claim and any uncommitted changes. Keep rendering local and free of side effects, since a worker holds the claimed rows during the batch and writers to the same objects can wait for it.
+Source triggers deduplicate events per object and increment their revisions. A pending event hides any existing document until the new projection is published. Workers claim due batches with `FOR UPDATE SKIP LOCKED`, publish and acknowledge the claimed revision atomically, and retry failures with exponential backoff capped at an hour. Each failure is logged with its traceback on the `pgsnoop` logger; the event keeps only the exception type. Reconciliation leaves queued events and their backoff alone. A crash rolls back the claim and any uncommitted changes. Keep rendering local and free of side effects, since a worker holds the claimed rows during the batch and a write to an object whose event is in a running batch waits for that batch.
+
+### Related changes
+
+Writes to tables along `dependencies` do not look up the affected roots. When an update changes a related row, compared by its text representation, the trigger appends the row's referenced key and the dependency path to a separate queue: the value of the column the foreign key points to, which need not be the primary key. Writers only append to this queue, so they never wait for each other or for a worker, and no lock is taken. Inserting a related row needs no event: a root reaches a row only through a foreign key on the path, and writing that foreign key queues an event of its own. Deleting one queues its key, because deferred foreign key checks let the same transaction insert the key again.
+
+Before rendering, a worker expands these changes with one SQL statement per path. The statement selects the roots that reach the changed keys in committed data, queues them as ordinary root events, and removes the expanded changes. Until then, affected documents keep their previous content; after expansion they are hidden until republished, like any pending document. A change that fans out to many roots costs the writer one queue row and the worker one statement plus the rendering. Writes to a table that is also a dependency of a trigger-mode index still take that index's lock.
 
 Run the worker as described in [Operations](operations.md#workers-and-maintenance).
 
@@ -92,4 +110,4 @@ with transaction.atomic():
     enqueue(Article, tag.articles.values_list("pk", flat=True))
 ```
 
-`enqueue(model, object_ids, *, using="default")` takes a bounded set of IDs and writes them on the connection of `using`.
+`enqueue(model, object_ids, *, using="default")` takes a bounded set of IDs and writes them on the connection of `using`. Like the triggers, it notifies listening workers when the transaction commits.

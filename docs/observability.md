@@ -59,3 +59,24 @@ With `opentelemetry-api` installed, for example through the `otel` extra, every 
 | `pgsnoop.failed_providers` | Present when a provider failed. |
 
 A search that raises records the exception on its span and sets the error status.
+
+## Indexing lag
+
+Outbox indexes lag behind their sources until a worker has run, see [Indexing](indexing.md#trigger-or-outbox). `pgsnoop.outbox.lag()` returns an `OutboxLag` for all registered outbox indexes in one query:
+
+| Field | Meaning |
+| --- | --- |
+| `due` | Root events due now, including retries whose backoff has passed. |
+| `related` | Related-row changes the worker has not yet expanded to root events. |
+| `oldest_seconds` | Seconds since the oldest of them was queued, or `None` when nothing is waiting. |
+
+```python
+from prometheus_client import Gauge
+
+from pgsnoop.outbox import lag
+
+LAG = Gauge("pgsnoop_outbox_lag_seconds", "Age of the oldest pending indexing work")
+LAG.set_function(lambda: lag().oldest_seconds or 0)
+```
+
+The age survives retries and new revisions of the same object, so it keeps growing while a worker is down or an event keeps failing. Alert on it when delayed indexing matters to the application. `pgsnoop_inspect --json` reports the same backlog per model, see [Operations](operations.md#workers-and-maintenance).
