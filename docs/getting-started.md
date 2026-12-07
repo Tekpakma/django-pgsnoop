@@ -4,7 +4,7 @@
 
 - Python 3.11 to 3.14
 - Django 5.2 to 6.1
-- PostgreSQL 14 or newer (15 or newer with Django 6), with the `pg_trgm` extension available
+- PostgreSQL 14 or newer (15 or newer with Django 6), with the `pg_trgm` extension available and a UTF-8 database encoding
 - psycopg 3
 
 [Supported versions](stability.md#supported-versions) explains how these versions change during 1.x.

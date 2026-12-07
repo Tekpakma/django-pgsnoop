@@ -15,9 +15,17 @@ from django.db.models import (
     Value,
     When,
 )
-from django.db.models.expressions import Col
+from django.db.models.expressions import (
+    Col,
+    CombinedExpression,
+    ExpressionWrapper,
+    NegatedExpression,
+    Ref,
+    ResolvedOuterRef,
+)
 from django.db.models.functions import Cast
 from django.db.models.lookups import Exact, In
+from django.db.models.sql.where import WhereNode
 
 from .models import OutboxEvent
 
@@ -105,6 +113,39 @@ def checked_queryset(queryset, model, using):
     return queryset
 
 
+def _keeps_rows(expression) -> bool:
+    # Whether the expression yields one value per row, so that EXISTS dropping it from the
+    # SELECT list cannot change the rows. Set-returning functions can hide in a plain Func
+    # or RawSQL, so only Django's own scalar expressions qualify.
+    if isinstance(expression, Subquery):
+        return True
+    kind = type(expression)
+    if kind not in _SCALAR_EXPRESSIONS and not kind.__module__.startswith(_SCALAR_MODULES):
+        return False
+    if expression.contains_aggregate or expression.contains_over_clause:
+        return False
+    return all(
+        _keeps_rows(source) for source in expression.get_source_expressions() if source is not None
+    )
+
+
+_SCALAR_EXPRESSIONS = frozenset(
+    {
+        Case,
+        Col,
+        CombinedExpression,
+        ExpressionWrapper,
+        NegatedExpression,
+        Ref,
+        ResolvedOuterRef,
+        Value,
+        When,
+        WhereNode,
+    }
+)
+_SCALAR_MODULES = ("django.db.models.functions.", "django.db.models.lookups")
+
+
 def _needs_membership(query) -> bool:
     # Correlation can change the rows seen by windows and aggregates. EXISTS also
     # removes selected expressions, including functions that can change the row count.
@@ -113,7 +154,7 @@ def _needs_membership(query) -> bool:
         or bool(query.combinator)
         or bool(query.distinct_fields)
         or query.group_by is not None
-        or bool(query.annotation_select)
+        or not all(_keeps_rows(annotation) for annotation in query.annotation_select.values())
         or bool(query.extra_select)
         or query.where.contains_over_clause
     )

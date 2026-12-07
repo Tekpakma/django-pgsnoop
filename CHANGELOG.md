@@ -19,9 +19,18 @@ Release candidate `1.0.0rc1` contains everything below.
   raise `ImproperlyConfigured`. `psycopg-pool` is no longer needed; the `async` extra is empty.
 - The missing-`vector`-extension check is now `pgsnoop.E007`; it shared `pgsnoop.E005` with the
   trigger migration check. Update `SILENCED_SYSTEM_CHECKS` if you silenced either.
+- The search database must use the UTF-8 encoding; `check --deploy --database` reports other
+  encodings as `pgsnoop.E006`.
 
 ### Changes
 
+- Identifier and title prefixes are matched as byte-order ranges instead of `LIKE`, so a
+  generic plan of a server-side prepared statement keeps using the B-tree index (31.8 ms ->
+  0.8 ms for an identifier prefix statement). The ranges need a UTF-8 database.
+  `docs/performance.md` describes settings for prepared statements and PgBouncer.
+- `FullTextPrefixMatch(fallback_only=True)` runs the final-word prefix tier only when earlier
+  tiers found no authorized model hit. The tier stays opt-in: as a default it ran one more
+  statement per search and raised incomplete searches under eight-client load.
 - Async search keeps its own small connection pool per event loop without background tasks. It
   closes with the loop, so `asyncio.run()` and `async_to_sync()` from WSGI views and task
   workers no longer leak connections. Waiting for and opening a connection count against the
@@ -35,7 +44,9 @@ Release candidate `1.0.0rc1` contains everything below.
 - Scopes too large for the scope-first probe are remembered for a minute, which saves the
   probe on the following searches (about 20% on selective multi-word searches).
 - Policies with window functions, grouping, `DISTINCT ON` or set operations are evaluated
-  before their primary keys are selected; unsupported projections fail closed.
+  before their primary keys are selected; unsupported projections fail closed. Policies that
+  filter on scalar annotations such as `annotate(shared=Exists(...))` keep the correlated
+  check (an identifier search went from 16.1 to 6.7 ms p50 in the benchmark).
 - Scope-first ranking for small authorized scopes, a capped supplemental fuzzy stage, a short
   word-prefix probe, and completion status: `search_response()`, `asearch_response()` and the
   Strawberry `search_response_field()` report whether the search finished.

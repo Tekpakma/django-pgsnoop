@@ -176,7 +176,7 @@ class NoPgsnoopOnSqlite:
 
 
 class _NoExtensions:
-    """A PostgreSQL connection whose database has no pg_trgm and no triggers."""
+    """A PostgreSQL connection whose database has no pg_trgm, no triggers and SQL_ASCII."""
 
     vendor = "postgresql"
     pg_version = 160000
@@ -191,10 +191,10 @@ class _NoExtensions:
         return False
 
     def execute(self, sql, params=None):
-        pass
+        self.sql = sql
 
     def fetchone(self):
-        return (False,)
+        return ("SQL_ASCII",) if "server_encoding" in self.sql else (False,)
 
     def fetchall(self):
         return [("missing_trigger",)]
@@ -214,9 +214,9 @@ class DeploymentCheckTests(SimpleTestCase):
     def test_missing_extension_and_triggers_are_reported(self):
         with patch("pgsnoop.checks.connections", {"default": _NoExtensions()}):
             errors = check_database(None, databases=["default"])
-        self.assertEqual(errors[0].id, "pgsnoop.E003")
-        self.assertEqual({error.id for error in errors[1:]}, {"pgsnoop.E004"})
-        self.assertEqual(len(errors), 1 + len(search.indexes))
+        self.assertEqual([error.id for error in errors[:2]], ["pgsnoop.E003", "pgsnoop.E006"])
+        self.assertEqual({error.id for error in errors[2:]}, {"pgsnoop.E004"})
+        self.assertEqual(len(errors), 2 + len(search.indexes))
 
     def test_invalid_registrations_are_reported_once(self):
         with patch.dict(search.indexes, {Customer: InvalidIndex()}):

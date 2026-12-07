@@ -63,6 +63,11 @@ def check_database(app_configs, **kwargs):
                         id="pgsnoop.E003",
                     )
                 )
+            cursor.execute("SELECT current_setting('server_encoding')")
+            if cursor.fetchone()[0] != "UTF8":
+                errors.append(
+                    Error(f"{alias} must use the UTF8 database encoding.", id="pgsnoop.E006")
+                )
             for model, index in search.indexes.items():
                 if not router.allow_migrate_model(alias, model) and alias != search_alias:
                     continue

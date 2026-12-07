@@ -34,7 +34,7 @@ class ContractAuditSearch(SearchIndex[Contract]):
 
 ## Set-sensitive querysets
 
-Policies and filters with window calculations, grouping, slices, `DISTINCT ON`, or set operations are evaluated before search selects their primary keys. Keep the model's primary key in the projection for these querysets. Every arm of a combined queryset must use the same model and select its primary key in the same position. An unsupported projection raises `ImproperlyConfigured` before results can be returned.
+Policies and filters with window calculations, grouping, slices, `DISTINCT ON`, or set operations are evaluated before search selects their primary keys. So are selected annotations other than Django's scalar expressions, such as a plain `Func` or `RawSQL` that could return a set; annotations like `Exists`, `Subquery`, `Case`, or `Lower` keep the faster correlated check. Keep the model's primary key in the projection for these querysets. Every arm of a combined queryset must use the same model and select its primary key in the same position. An unsupported projection raises `ImproperlyConfigured` before results can be returned.
 
 ## What the index may contain
 

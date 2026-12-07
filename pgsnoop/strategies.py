@@ -49,13 +49,15 @@ class IdentifierMatch:
         return Tier.IDENTIFIER_PREFIX if self.prefix else Tier.IDENTIFIER
 
     def match(self, query, documents, *, limit):
-        lookup = "searchkeyword__value__startswith" if self.prefix else "searchkeyword__value"
+        lookup = "searchkeyword__value__pgsnoop_prefix" if self.prefix else "searchkeyword__value"
         # Equality matches at most one keyword per document. A prefix can match several.
         boost = Max("searchkeyword__boost") if self.prefix else F("searchkeyword__boost")
         return Match(Q(**{lookup: normalized(query.text)}), Cast(boost, FloatField()))
 
     def _prefix_keywords(self, query, using):
-        return SearchKeyword.objects.using(using).filter(value__startswith=normalized(query.text))
+        return SearchKeyword.objects.using(using).filter(
+            value__pgsnoop_prefix=normalized(query.text)
+        )
 
     def _highest_boost_match(self, keywords):
         strongest = keywords.filter(document_id=OuterRef("pk"), boost=MAX_FIELD_BOOST)
@@ -71,7 +73,7 @@ class TitleMatch:
         return Tier.TITLE_PREFIX if self.prefix else Tier.TITLE
 
     def match(self, query, documents, *, limit):
-        lookup = "title_key__startswith" if self.prefix else "title_key"
+        lookup = "title_key__pgsnoop_prefix" if self.prefix else "title_key"
         return Match(Q(**{lookup: normalized(query.text)}), Value(0.0))
 
 
@@ -96,6 +98,7 @@ class FullTextPrefixMatch:
     """Expand the final word for search-as-you-type on the existing search vector."""
 
     min_length: int = 2
+    fallback_only: bool = False
     tier: ClassVar[int] = Tier.FULL_TEXT_PREFIX
 
     def __post_init__(self):

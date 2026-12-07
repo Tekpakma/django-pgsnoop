@@ -18,7 +18,7 @@ pgsnoop’s own migrations and the generated trigger migrations run only on Post
 
 ## Deployment checks
 
-`check --deploy` reports missing trigger migrations (`pgsnoop.E005`) and, with `--database`, missing, disabled, or out-of-date triggers in the database.
+`check --deploy` reports missing trigger migrations (`pgsnoop.E005`) and, with `--database`, missing, disabled, or out-of-date triggers in the database and a database encoding other than UTF-8.
 
 ```sh
 python manage.py pgsnoop_makemigrations --check

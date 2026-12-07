@@ -4,9 +4,21 @@ from uuid import UUID
 
 from django.core.exceptions import ImproperlyConfigured
 from django.db import connection, transaction
-from django.db.models import BooleanField, Count, Exists, F, FloatField, Q, Value, Window
+from django.db.models import (
+    BooleanField,
+    Count,
+    Exists,
+    F,
+    FloatField,
+    Func,
+    IntegerField,
+    OuterRef,
+    Q,
+    Value,
+    Window,
+)
 from django.db.models.expressions import RawSQL
-from django.db.models.functions import RowNumber
+from django.db.models.functions import Lower, RowNumber
 from django.test import TestCase
 from django.test.utils import CaptureQueriesContext
 
@@ -30,6 +42,7 @@ from pgsnoop.strategies import (
     FuzzyMatch,
     IdentifierMatch,
     Match,
+    TitleMatch,
 )
 
 from .catalog.models import Article, Contract, Customer, Permission, PrivateNote
@@ -297,6 +310,16 @@ class SearchTests(TestCase):
             self.assertEqual(find("terminal van", models=[Customer], strategies=strategies), [])
             fuzzy.assert_called_once()
 
+    def test_fallback_only_word_prefix_runs_without_earlier_model_hits(self):
+        titled = self.customer("Harbor terminal")
+        completion = self.customer("Importer", description="harbor terminals overview")
+        strategies = [TitleMatch(), FullTextPrefixMatch(fallback_only=True)]
+        hits = find("harbor terminal", models=[Customer], strategies=strategies)
+        self.assertEqual([hit.object_id for hit in hits], [str(titled.pk)])
+        hits = find("harbor termin", models=[Customer], strategies=strategies)
+        self.assertCountEqual([hit.object_id for hit in hits], [str(titled.pk), str(completion.pk)])
+        self.assertEqual({hit.tier for hit in hits}, {Tier.FULL_TEXT_PREFIX})
+
     def test_query_is_plain_text_and_prefix_wildcards_are_literals(self):
         literal = self.customer("Percent", "A%_7-123")
         self.customer("Unrelated", "ABX7-123")
@@ -307,6 +330,46 @@ class SearchTests(TestCase):
             find("a" * 257)
         with self.assertRaises(ValueError):
             find("a", limit=101)
+
+    def test_prefix_ranges_match_exactly_the_keys_with_the_prefix(self):
+        from pgsnoop.models import SearchKeyword
+        from pgsnoop.strategies import normalized
+
+        document = SearchDocument.objects.get(
+            content_type="catalog.customer", object_id=self.customer("Range", "RANGE").pk
+        )
+        top = chr(0x10FFFF)
+        values = [
+            "cp",
+            "cp-0",
+            "cp-00003",
+            "cp-00003" + top,
+            "cp-00003" + top * 3 + "z",
+            "cp-0000" + top,
+            "cp-00004",
+            "cp-0000/",
+            "cp-0000_",
+            "cp-0000%",
+            "cq",
+            "cp-ä" + "x" * 300,
+            "cp-" + top * 509,
+            top * 512,
+            "é" * 512,
+            "a%_7-123",
+            "abx7-123",
+        ]
+        SearchKeyword.objects.bulk_create(
+            SearchKeyword(document=document, value=value, boost=1) for value in values
+        )
+        stored = list(SearchKeyword.objects.values_list("value", flat=True))
+        prefixes = ["c", "cp-", "CP-0000", "cp-00003", "cp-0000" + top, top, top * 2, "é", "a%_"]
+        for prefix in prefixes:
+            with self.subTest(prefix=prefix):
+                matched = SearchKeyword.objects.filter(value__pgsnoop_prefix=normalized(prefix))
+                expected = [value for value in stored if value.startswith(prefix.lower())]
+                self.assertCountEqual(matched.values_list("value", flat=True), expected)
+        title = SearchDocument.objects.filter(title_key__pgsnoop_prefix=normalized("RAN"))
+        self.assertEqual(list(title.values_list("pk", flat=True)), [document.pk])
 
     def test_authorization_applied_before_limit_and_permission_revocation_is_live(self):
         visible = self.customer("Nordwind Airlines", description="public")
@@ -410,6 +473,37 @@ class SearchTests(TestCase):
         )
         self.assertEqual(list(intersection), [])
         with patch.object(search.indexes[Customer], "scope_queryset", return_value=intersection):
+            self.assertEqual(find("SHIP-1", models=[Customer]), [])
+
+    def test_scalar_annotations_use_exists_and_set_returning_ones_keep_their_rows(self):
+        owned = self.customer("Vessel owned", "SHIP-1")
+        shared = self.customer("Vessel shared", "SHIP-2", owner=8)
+        self.customer("Vessel hidden", "SHIP-3", owner=8)
+        Permission.objects.create(customer=shared, principal=1)
+
+        def annotated(queryset, context):
+            grant = Permission.objects.filter(customer=OuterRef("pk"), principal=1)
+            return queryset.annotate(shared=Exists(grant), label=Lower("name")).filter(
+                Q(owner=1) | Q(shared=True)
+            )
+
+        def set_returning(queryset, context):
+            empty = Func(
+                Value("{}"),
+                function="unnest",
+                template="unnest(%(expressions)s::int[])",
+                output_field=IntegerField(),
+            )
+            return queryset.annotate(member=empty)
+
+        index = search.indexes[Customer]
+        with patch.object(index, "scope_queryset", side_effect=annotated):
+            with CaptureQueriesContext(connection) as captured:
+                hits = find("vessel", models=[Customer], hydrate=True)
+            self.assertCountEqual([hit.instance for hit in hits], [owned, shared])
+            self.assertFalse(any("pgsnoop_scope" in query["sql"] for query in captured))
+        with patch.object(index, "scope_queryset", side_effect=set_returning):
+            self.assertEqual(find("vessel", models=[Customer], hydrate=True), [])
             self.assertEqual(find("SHIP-1", models=[Customer]), [])
 
     def test_grouped_policy_without_primary_keys_fails_closed(self):

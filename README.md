@@ -10,7 +10,7 @@ Unified search for Django models, pages, and actions using PostgreSQL. Search ap
 
 ## Install
 
-Requires Python 3.11+, Django 5.2 to 6.1, PostgreSQL 14+ (15+ with Django 6), and psycopg 3. Install `django-pgsnoop`, with extras such as `django-pgsnoop[strawberry,otel]`, from your package index, or `pip install .` from this checkout.
+Requires Python 3.11+, Django 5.2 to 6.1, PostgreSQL 14+ (15+ with Django 6) with a UTF-8 database encoding, and psycopg 3. Install `django-pgsnoop`, with extras such as `django-pgsnoop[strawberry,otel]`, from your package index, or `pip install .` from this checkout.
 
 | Extra | Adds |
 | --- | --- |
