@@ -57,6 +57,9 @@ Release candidate `1.0.0rc1` contains everything below.
 - Clear errors for unregistered models, non-string queries and unencodable text, and for
   Strawberry field options that collide with the field's own arguments.
 - Tests run against PostgreSQL 14, 16 and 18, with pgvector, and with uvloop as the event loop.
+- Favourites: the optional app `pgsnoop.contrib.favorites` saves objects per user and lists
+  them in order with current data through `lookup()`, leaving out what the user may no longer
+  see. Targets are registered models, providers, or names from `PGSNOOP_FAVORITES["targets"]`.
 - Observability: the `pgsnoop.observability.search_completed` signal reports duration,
   statements, time per tier, results, completion and failed providers of every search, and
   with the new `otel` extra each search records an OpenTelemetry span with the same figures.

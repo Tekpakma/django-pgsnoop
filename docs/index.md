@@ -13,6 +13,7 @@ Unified search for Django models, pages, and actions using PostgreSQL. Search ap
 | [Providers and semantic search](providers.md) | Inline and deferred providers, pgvector semantic search. |
 | [Async search](async.md) | Native mode, connection pools, thread mode, uvloop and Trio, async policies and providers. |
 | [GraphQL](graphql.md) | Strawberry fields. |
+| [Favourites](favorites.md) | Saved objects per user, listed with current data while visible. |
 | [Operations](operations.md) | Trigger migrations, deployment checks, workers, reconcile and rebuild, upgrades, command reference. |
 | [Observability](observability.md) | The search metrics signal and OpenTelemetry spans. |
 | [Performance](performance.md) | Time budget, settings, measured results. |

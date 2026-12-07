@@ -15,6 +15,7 @@ SemVer covers these interfaces. A 1.x release does not remove or rename them, ch
 | Python package | Every name in `pgsnoop.__all__`: `search`, `SearchRegistry`, `SearchIndex`, `TextField`, `KeywordField`, `StoredField`, `SearchContext`, `SearchOptions`, `SearchResult`, `SearchResponse`, `RenderedDocument`, `SearchProvider`, `ProviderHit`, `Tier`, and `LookupTimeout`, with their documented attributes, arguments and methods. |
 | Strategies | The public classes and constants in `pgsnoop.strategies`: `SearchStrategy`, `Match`, `IdentifierMatch`, `TitleMatch`, `FullTextMatch`, `FullTextPrefixMatch`, `FuzzyMatch`, and `DEFAULT_STRATEGIES`. |
 | Strawberry | `search_field()`, `search_response_field()`, `deferred_search_field()`, and `request_context()` in `pgsnoop.contrib.strawberry`, and the GraphQL types and fields they produce: `SearchResult` and `SearchResponse`. New GraphQL fields may be added in minor releases. |
+| Favourites | `pgsnoop.contrib.favorites`: `favorites()`, `afavorites()`, `save_favorites()`, `asave_favorites()`, `Favorite`, the `PGSNOOP_FAVORITES` options, and the table created by its migrations. |
 | Async | `pgsnoop.aio.aclose()`. |
 | Observability | `pgsnoop.observability.search_completed`, `SearchStats` and its fields, and the span names and attribute keys. Minor releases may add fields and attributes; the number of statements a search runs is not stable. |
 | Outbox | `pgsnoop.outbox.enqueue()`, `pgsnoop.outbox.process_batch()`, and its `BatchResult`. |
