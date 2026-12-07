@@ -22,6 +22,7 @@ nav:
       - providers.md
       - async.md
       - graphql.md
+      - favorites.md
   - Operations:
       - operations.md
       - observability.md
@@ -37,6 +38,7 @@ nav:
       - reference/types.md
       - reference/strategies.md
       - reference/strawberry.md
+      - reference/favorites.md
       - reference/outbox.md
       - reference/vector.md
 

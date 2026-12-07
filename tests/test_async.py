@@ -135,12 +135,14 @@ class AsyncSearchTests(TransactionTestCase):
     async def test_timeout_keeps_completed_tiers(self):
         for name in ("combined", "transaction"):
             with mode(name):
+                # Open the pooled connection first; its setup counts against the budget.
+                await search.asearch(query="NORDWIND", context=CONTEXT)
                 response = await search.asearch_response(
                     query="NORDWIND",
                     context=CONTEXT,
                     strategies=[DEFAULT_STRATEGIES[0], SlowMatch()],
                     limit=2,
-                    options=SearchOptions(timeout_ms=200, jit=False),
+                    options=SearchOptions(timeout_ms=600, jit=False),
                 )
                 self.assertEqual(
                     keys(response.results), [(Customer, str(self.exact.pk), Tier.IDENTIFIER, 10)]
@@ -198,7 +200,10 @@ class AsyncSearchTests(TransactionTestCase):
                 return cursor.fetchone()[0]
 
         self.assertGreaterEqual(await sync_to_async(terminate_others)(), 1)
-        rows = await search.asearch(query="NORDWIND", context=CONTEXT, limit=1)
+        # The retry reconnects within the original budget; allow for a slow connection setup.
+        rows = await search.asearch(
+            query="NORDWIND", context=CONTEXT, limit=1, options=SearchOptions(timeout_ms=2000)
+        )
         self.assertEqual(rows[0].object_id, str(self.exact.pk))
 
     @closing_pools

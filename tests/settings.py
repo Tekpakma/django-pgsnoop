@@ -31,7 +31,14 @@ elif os.environ.get("PGSNOOP_TEST_UVLOOP") == "1":
     _use_event_loop_policy(lambda: uvloop.EventLoopPolicy())
 
 SECRET_KEY = "pgsnoop-integration-tests"
-INSTALLED_APPS = ["django.contrib.postgres", "pgsnoop", "tests.catalog"]
+INSTALLED_APPS = [
+    "django.contrib.auth",
+    "django.contrib.contenttypes",
+    "django.contrib.postgres",
+    "pgsnoop",
+    "pgsnoop.contrib.favorites",
+    "tests.catalog",
+]
 if os.environ.get("PGSNOOP_TEST_VECTOR") == "1":
     INSTALLED_APPS += ["pgsnoop.vector"]
 DATABASES = {

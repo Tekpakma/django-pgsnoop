@@ -83,6 +83,7 @@ To try a command palette on 150,000 generated records, run `./demo/run.sh` from 
 - [Providers and semantic search](docs/providers.md)
 - [Async search](docs/async.md): native mode, connection pools, thread mode for tests, uvloop
 - [GraphQL](docs/graphql.md): Strawberry fields
+- [Favourites](docs/favorites.md): saved objects per user, listed with current data
 - [Operations](docs/operations.md): trigger migrations, deployment checks, workers, reconcile and rebuild, upgrades
 - [Observability](docs/observability.md): search metrics and OpenTelemetry spans
 - [Performance](docs/performance.md): time budget, settings, measured results

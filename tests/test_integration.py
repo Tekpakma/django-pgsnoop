@@ -23,7 +23,14 @@ class SQLiteMigrationTests(TransactionTestCase):
     def test_migrations_apply_without_postgresql_schema(self):
         tables = connections["sqlite"].introspection.table_names()
         self.assertIn("catalog_customer", tables)
-        self.assertFalse([table for table in tables if table.startswith("pgsnoop_")])
+        # Favourites are an ordinary table; only search itself needs PostgreSQL.
+        self.assertFalse(
+            [
+                table
+                for table in tables
+                if table.startswith("pgsnoop_") and not table.startswith("pgsnoop_favorites_")
+            ]
+        )
 
 
 class TriggerMigrationPlanTests(SimpleTestCase):
