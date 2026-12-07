@@ -21,12 +21,12 @@ from .test_cancellation import loop_pool
 from .test_cancellation import session_state as async_session_state
 
 CONTEXT = SearchContext(attributes={"principal": 1})
-OPTIONS = SearchOptions(timeout_ms=300, jit=False, work_mem_kb=2048)
+OPTIONS = SearchOptions(timeout_ms=1000, jit=False, work_mem_kb=2048)
 ARGUMENTS = {"query": "harbor", "context": CONTEXT, "models": [Customer, Contract]}
 
 
 @contextmanager
-def slow_hydration(seconds=2):
+def slow_hydration(seconds=5):
     """Hydration statements sleep in PostgreSQL until the statement timeout cancels them."""
 
     def build(queryset):

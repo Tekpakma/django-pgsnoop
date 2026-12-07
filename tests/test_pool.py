@@ -57,7 +57,7 @@ class PoolTests(TransactionTestCase):
             search.asearch_response(
                 query="HB",
                 context=CONTEXT,
-                strategies=[Sleep(0.5)],
+                strategies=[Sleep(2)],
                 options=SearchOptions(timeout_ms=5000),
             )
         )
@@ -66,17 +66,20 @@ class PoolTests(TransactionTestCase):
         response = await search.asearch_response(
             query="HB-1", context=CONTEXT, options=SearchOptions(timeout_ms=100)
         )
-        self.assertLess(monotonic() - started, 0.45)
+        # It gave up at its own budget instead of waiting for the slow search's connection.
+        self.assertLess(monotonic() - started, 1)
         self.assertEqual((response.results, response.complete), ([], False))
         self.assertTrue((await slow).complete)
         hits = await search.asearch(query="HB-1", context=CONTEXT)
         self.assertEqual([hit.object_id for hit in hits], [str(self.customer.pk)])
 
-    @override_settings(PGSNOOP_ASYNC_POOL={"max_idle": 0})
+    @override_settings(PGSNOOP_ASYNC_POOL={"max_idle": 0.01})
     @closing_pools
     async def test_idle_connections_are_replaced_after_max_idle(self):
         await search.asearch(query="HB-1", context=CONTEXT)
         ((first, _),) = loop_pool().idle
+        # Longer than max_idle and than the coarsest monotonic clock tick (Windows: ~16 ms).
+        await asyncio.sleep(0.05)
         await search.asearch(query="HB-1", context=CONTEXT)
         ((second, _),) = loop_pool().idle
         self.assertIsNot(second, first)

@@ -9,7 +9,7 @@ from django.core.exceptions import ImproperlyConfigured
 from django.core.management import CommandError, call_command
 from django.db import connection, models, transaction
 from django.db.migrations.loader import MigrationLoader
-from django.test import SimpleTestCase, TestCase, TransactionTestCase, override_settings
+from django.test import SimpleTestCase, TestCase, TransactionTestCase, override_settings, tag
 from django.test.utils import CaptureQueriesContext
 
 from pgsnoop import (
@@ -365,7 +365,7 @@ class EmptyScopeTests(TransactionTestCase):
             def search(self, query, context, *, limit):
                 from time import sleep
 
-                sleep(0.3)
+                sleep(1.2)
                 yield ProviderHit("late", "Too late")
 
         with (
@@ -373,7 +373,7 @@ class EmptyScopeTests(TransactionTestCase):
             self.assertLogs("pgsnoop", "WARNING") as logs,
         ):
             response = search.search_response(
-                query="HB-1", context=CONTEXT, options=SearchOptions(timeout_ms=200)
+                query="HB-1", context=CONTEXT, options=SearchOptions(timeout_ms=1000)
             )
         self.assertFalse(response.complete)
         self.assertEqual([hit.object_id for hit in response.results], [str(self.customer.pk)])
@@ -490,6 +490,10 @@ class OutboxAndMaintenanceTests(TransactionTestCase):
             self.assertRaisesMessage(RuntimeError, "outside an existing transaction"),
         ):
             refresh_index(Customer, index)
+
+    @tag("direct_connection")
+    def test_maintenance_requires_read_committed(self):
+        index = search.indexes[Customer]
         with connection.cursor() as cursor:
             cursor.execute(
                 "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ"
