@@ -58,7 +58,8 @@ def refresh_index(
             raise RuntimeError("Index maintenance requires READ COMMITTED isolation.")
 
     def lock_relations(cursor):
-        if spec.relations:
+        # Outbox writes queue events instead of rendering, so they need no serialization.
+        if spec.relations and is_sql:
             cursor.execute("SELECT pg_advisory_xact_lock(%s)", [RELATION_LOCK])
 
     def synchronize(ids, cursor):
@@ -91,12 +92,10 @@ def refresh_index(
     for ids in _pages(candidates, "pk", batch_size):
         with transaction.atomic(using=using), connection.cursor() as cursor:
             lock_relations(cursor)
-            present = list(
-                source.filter(pk__in=ids)
-                .order_by("pk")
-                .select_for_update()
-                .values_list("pk", flat=True)
-            )
+            page = source.filter(pk__in=ids).order_by("pk")
+            if is_sql:
+                page = page.select_for_update()
+            present = list(page.values_list("pk", flat=True))
             synchronize(present, cursor)
             refreshed += len(present)
     for ids in _pages(documents, "pk", batch_size):

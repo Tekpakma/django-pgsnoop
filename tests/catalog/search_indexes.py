@@ -2,7 +2,7 @@ from django.db.models import Q
 
 from pgsnoop import KeywordField, RenderedDocument, SearchIndex, StoredField, TextField, search
 
-from .models import Article, Contract, Customer, PrivateNote
+from .models import Article, Contract, Customer, PrivateNote, Shipment
 
 
 @search.register(Customer)
@@ -57,3 +57,15 @@ class ArticleIndex(SearchIndex[Article]):
 @search.register(PrivateNote)
 class NoteIndex(SearchIndex[PrivateNote]):
     title = TextField("title")
+
+
+@search.register(Shipment)
+class ShipmentIndex(SearchIndex[Shipment]):
+    synchronization = "outbox"
+    dependencies = ("supplier__country",)
+    title = TextField("title", boost=5)
+    supplier = TextField("supplier__name")
+    country = StoredField("supplier__country__name")
+
+    def scope_queryset(self, queryset, context):
+        return queryset.filter(owner=context.attributes.get("principal"))

@@ -117,7 +117,8 @@ class SynchronizationTests(TransactionTestCase):
         process_batch()
         self.assertEqual({row.model for row in find("Suriname")}, {Article, Customer})
         Country.objects.filter(pk=country.pk).update(name="Barbados")
-        self.assertEqual(find("Suriname"), [])
+        # The outbox document keeps its content until a worker expands the related change.
+        self.assertEqual([row.model for row in find("Suriname")], [Article])
         self.assertEqual(find("Barbados")[0].object_id, str(customer.pk))
         process_batch()
         self.assertEqual({row.model for row in find("Barbados")}, {Article, Customer})

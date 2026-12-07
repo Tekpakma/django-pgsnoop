@@ -11,8 +11,11 @@ from .indexing import definition, parent
 DOCUMENT = '"pgsnoop_searchdocument"'
 KEYWORD = '"pgsnoop_searchkeyword"'
 OUTBOX = '"pgsnoop_outboxevent"'
+RELATED = '"pgsnoop_relatedevent"'
+# Workers LISTEN on it. PostgreSQL delivers a notification at commit, once per transaction.
+CHANNEL = "pgsnoop_outbox"
 
-# Shared by writes and maintenance for indexes with relational dependencies.
+# Shared by writes and maintenance of trigger indexes with relational dependencies.
 RELATION_LOCK = 1641264776325833383
 LOCK_FUNCTION = '"pgsnoop_lock_relations"'
 
@@ -44,6 +47,7 @@ def _postgresql_types(connection):
 
 
 def enqueue_sql(label, ids):
+    """Upsert root events. A new revision of a pending event is due again at once."""
     return f"""
         INSERT INTO {OUTBOX} AS queued
             (content_type, object_id, revision, attempts, available_at, last_error)
@@ -53,8 +57,12 @@ def enqueue_sql(label, ids):
         ORDER BY object_id COLLATE "C"
         ON CONFLICT (content_type, object_id) DO UPDATE SET
             revision = queued.revision + 1, attempts = 0,
-            available_at = EXCLUDED.available_at, last_error = '';
+            available_at = EXCLUDED.available_at, last_error = ''
     """
+
+
+def notify_sql():
+    return f"IF FOUND THEN PERFORM pg_notify({literal(CHANNEL)}, ''); END IF;"
 
 
 def vector_sql(parts):
@@ -202,13 +210,19 @@ def _text(alias, columns):
 
 
 def _changed_keys(key, columns, outputs):
-    """Select outputs from updated rows whose key disappeared or whose columns changed."""
-    changed = f"({_text('old_row', columns)}) IS DISTINCT FROM ({_text('new_row', columns)})"
+    """Select outputs from updated rows whose key disappeared or whose columns changed.
+
+    With columns=None any change to the row counts, compared by its text representation.
+    """
+    if columns is None:
+        changed = "old_row::text IS DISTINCT FROM new_row::text"
+    else:
+        changed = f"({_text('old_row', columns)}) IS DISTINCT FROM ({_text('new_row', columns)})"
     key = quote(key)
     return [
         f"SELECT {output.replace('{row}', this)} FROM {this}_rows {this}_row "
         f"LEFT JOIN {other}_rows {other}_row ON {other}_row.{key} = {this}_row.{key} "
-        f"WHERE {other}_row.{key} IS NULL" + (f" OR {changed}" if columns else "")
+        f"WHERE {other}_row.{key} IS NULL" + (f" OR {changed}" if columns != [] else "")
         for this, other in (("new", "old"), ("old", "new"))
         for output in outputs
     ]
@@ -254,9 +268,15 @@ def _hops(spec, path):
     return "".join(join + " " for join in joins), alias
 
 
+def _union(selects):
+    if len(selects) > 1:
+        return " UNION ".join(selects)
+    return selects[0].replace("SELECT ", "SELECT DISTINCT ", 1)
+
+
 def _events(spec, root, related):
+    """Trigger mode: the roots each statement changes, for synchronous rendering."""
     root_pk = quote(spec.model._meta.pk.column)
-    selective = spec.index.synchronization == "trigger"
     for event, rows in (
         ("insert", ("new_rows",)),
         ("update", ("old_rows", "new_rows")),
@@ -264,14 +284,14 @@ def _events(spec, root, related):
     ):
         for number, (source, paths) in enumerate([(root, ()), *related.items()]):
             dirty = []
-            if event == "update" and selective and not paths:
+            if event == "update" and not paths:
                 # Unchanged projections cannot change the document or its keywords.
                 dirty = _changed_keys(
                     spec.model._meta.pk.column,
                     [c for c in _root_columns(spec) if c != spec.model._meta.pk.column],
                     [f"{{row}}_row.{root_pk}::text"],
                 )
-            elif event == "update" and selective:
+            elif event == "update":
                 for path in paths:
                     reference = spec.relations[path]
                     related_pk = reference.related_model._meta.pk.column
@@ -298,26 +318,89 @@ def _events(spec, root, related):
                         f"JOIN {row} AS changed ON changed.{target} = {alias}.{column}"
                         for row in rows
                     )
-            ids = (
-                " UNION ".join(dirty)
-                if len(dirty) > 1
-                else dirty[0].replace("SELECT ", "SELECT DISTINCT ", 1)
+            yield event, rows, number, source, _union(dirty)
+
+
+def _outbox_events(spec, root, related):
+    """Outbox mode: queue changed roots, and changed related rows by the key their path
+    references, without reading other tables. Workers expand related rows after commit."""
+    label = literal(spec.model._meta.label_lower)
+    root_pk = quote(spec.model._meta.pk.column)
+    for event, rows in (
+        ("insert", ("new_rows",)),
+        ("update", ("old_rows", "new_rows")),
+        ("delete", ("old_rows",)),
+    ):
+        ids = _union([f"SELECT {root_pk}::text FROM {row}" for row in rows])
+        yield event, rows, 0, root, enqueue_sql(label, ids).rstrip() + ";"
+    # Inserting a related row changes no root's path by itself: a root reaches a row only
+    # through a foreign key on the path, writing that foreign key queues an event of its own,
+    # and foreign key constraints keep committed rows from referencing missing rows. Deleted
+    # keys are queued, since deferred constraints let a transaction insert the same key again.
+    for number, (source, paths) in enumerate(related.items(), 1):
+        for event, rows in (("update", ("old_rows", "new_rows")), ("delete", ("old_rows",))):
+            keys = []
+            for path in paths:
+                reference = spec.relations[path]
+                target = quote(reference.target_field.column)
+                key = f"{literal(path)}, {{row}}_row.{target}::text"
+                if event == "delete":
+                    keys.append(f"SELECT {key.replace('{row}', 'old')} FROM old_rows old_row")
+                else:
+                    # A Python renderer may read any column of a related row.
+                    keys += _changed_keys(reference.related_model._meta.pk.column, None, [key])
+            yield event, rows, number, source, related_sql(label, _union(keys)).rstrip() + ";"
+
+
+def related_sql(label, keys):
+    """Append related events. Writers never conflict on them, so they never wait."""
+    return f"""
+        INSERT INTO {RELATED} (content_type, relation, object_id)
+        SELECT {label}, relation, object_id
+        FROM ({keys}) AS dirty(relation, object_id)
+        WHERE object_id IS NOT NULL
+    """
+
+
+def expand_sql(spec, path, using=DEFAULT_DB_ALIAS):
+    """Claim related events of one path and queue the roots that reach their rows now.
+
+    Everything runs in one statement and one snapshot. A claimed event is visible only after
+    the write that queued it committed, so the roots found include every root that reached
+    the changed row when that write committed. Returns the claimed and queued counts.
+    """
+    reference = spec.relations[path]
+    joins, alias = _hops(spec, path)
+    label = literal(spec.model._meta.label_lower)
+    root_pk = quote(spec.model._meta.pk.column)
+    key_type = reference.target_field.rel_db_type(_postgresql_types(connections[using]))
+    roots = (
+        f"SELECT DISTINCT root.{root_pk}::text FROM {table(spec.model._meta.db_table)} root "
+        f"{joins}WHERE {alias}.{quote(reference.column)} IN "
+        f"(SELECT object_id::{key_type} FROM claimed)"
+    )
+    return f"""
+        WITH claimed AS (
+            DELETE FROM {RELATED} event
+            WHERE event.id IN (
+                SELECT id FROM {RELATED}
+                WHERE content_type = {label} AND relation = {literal(path)}
+                ORDER BY id LIMIT %s FOR UPDATE SKIP LOCKED
             )
-            yield event, rows, number, source, ids
+            RETURNING event.object_id
+        ), queued AS (
+            {enqueue_sql(label, roots)}
+            RETURNING 1
+        )
+        SELECT (SELECT count(*) FROM claimed), (SELECT count(*) FROM queued)
+    """
 
 
 def _guard_columns(spec, source, root, related):
-    """Columns whose update must serialize with related writes, or None for every update."""
+    """Columns whose update must serialize with related writes."""
     if source == root:
-        if spec.index.synchronization == "trigger":
-            return _root_columns(spec)
-        # Python renderers can read any root column; only references to related rows race.
-        return [spec.model._meta.pk.column] + [
-            relation.column for path, relation in spec.relations.items() if parent(path) is None
-        ]
-    if spec.index.synchronization == "trigger":
-        return _related_columns(spec, related[source])
-    return None
+        return _root_columns(spec)
+    return _related_columns(spec, related[source])
 
 
 @dataclass(frozen=True, slots=True)
@@ -337,29 +420,36 @@ def trigger_migration(model, index, *, using=DEFAULT_DB_ALIAS):
     for path, relation in spec.relations.items():
         related.setdefault(table(relation.related_model._meta.db_table), []).append(path)
     forward, reverse, triggers = [], [], []
-    if related:
+    synchronous = index.synchronization == "trigger"
+    if related and synchronous:
         for number, source in enumerate((root, *related)):
             trigger = f"{prefix}_guard_{number}"
             columns = _guard_columns(spec, source, root, related)
-            update = "UPDATE" if columns is None else f"UPDATE OF {', '.join(map(quote, columns))}"
             forward.append(
-                f"CREATE TRIGGER {quote(trigger)} BEFORE INSERT OR {update} OR DELETE ON {source} "
+                f"CREATE TRIGGER {quote(trigger)} BEFORE INSERT OR UPDATE OF "
+                f"{', '.join(map(quote, columns))} OR DELETE ON {source} "
                 f"FOR EACH STATEMENT EXECUTE FUNCTION {LOCK_FUNCTION}();"
             )
             reverse.append(f"DROP TRIGGER IF EXISTS {quote(trigger)} ON {source};")
             triggers.append((source, trigger))
-    if index.synchronization == "trigger":
+    if synchronous:
         forward.append(sync_function(spec, connection))
-    for event, rows, number, source, ids in _events(spec, root, related):
+        events = [
+            (
+                *event,
+                f"PERFORM {quote(prefix + '_sync')}"
+                f"(ARRAY(SELECT object_id FROM ({ids}) AS dirty(object_id)));",
+            )
+            for *event, ids in _events(spec, root, related)
+        ]
+    else:
+        events = [
+            (*event, f"{action}\n                {notify_sql()}")
+            for *event, action in _outbox_events(spec, root, related)
+        ]
+    for event, rows, number, source, action in events:
         name = f"{prefix}_{event}_{number}"
         aliases = " ".join(f"{row.split('_')[0].upper()} TABLE AS {row}" for row in rows)
-        if index.synchronization == "outbox":
-            action = enqueue_sql(literal(model._meta.label_lower), ids)
-        else:
-            action = (
-                f"PERFORM {quote(prefix + '_sync')}"
-                f"(ARRAY(SELECT object_id FROM ({ids}) AS dirty(object_id)));"
-            )
         forward.extend(
             [
                 f"""

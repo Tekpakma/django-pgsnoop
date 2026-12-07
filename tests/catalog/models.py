@@ -48,3 +48,16 @@ class Article(models.Model):
 
 class PrivateNote(models.Model):
     title = models.CharField(max_length=200)
+
+
+class Supplier(models.Model):
+    code = models.CharField(max_length=20, unique=True)
+    name = models.CharField(max_length=100)
+    country = models.ForeignKey(Country, null=True, on_delete=models.SET_NULL)
+
+
+class Shipment(models.Model):
+    owner = models.IntegerField(db_index=True)
+    title = models.CharField(max_length=200)
+    # References a unique column other than the primary key.
+    supplier = models.ForeignKey(Supplier, to_field="code", null=True, on_delete=models.SET_NULL)

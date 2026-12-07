@@ -73,6 +73,24 @@ class OutboxEvent(models.Model):
         indexes = [models.Index(fields=["available_at", "id"], name="pgsnoop_event_due")]
 
 
+class RelatedEvent(models.Model):
+    """A changed row on a dependency path, expanded to root events by the worker.
+
+    `relation` is the path whose last foreign key references the row, and `object_id` the
+    referenced key. Writers only append, so they never wait for each other or for a worker.
+    """
+
+    content_type = models.CharField(max_length=255, db_collation="C")
+    relation = models.TextField(db_collation="C")
+    object_id = models.TextField(db_collation="C")
+    queued_at = models.DateTimeField(db_default=Now())
+
+    class Meta:
+        indexes = [
+            models.Index(fields=["content_type", "relation", "id"], name="pgsnoop_related_due")
+        ]
+
+
 class PrefixRange(Lookup):
     """A prefix as a byte-order range on a key of at most 512 characters.
 

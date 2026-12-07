@@ -3,6 +3,7 @@ import logging
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import timedelta
+from time import monotonic
 
 from django.db import DEFAULT_DB_ALIAS, connections, transaction
 from django.db.models import Model
@@ -10,30 +11,60 @@ from django.db.models.functions import Now
 
 from . import RenderedDocument, SearchRegistry, search
 from .fields import KeywordField
-from .models import OutboxEvent
-from .trigger_sql import DOCUMENT, KEYWORD, document_update_sql, enqueue_sql, literal, vector_sql
+from .indexing import definition
+from .models import OutboxEvent, RelatedEvent
+from .trigger_sql import (
+    CHANNEL,
+    DOCUMENT,
+    KEYWORD,
+    OUTBOX,
+    RELATED,
+    document_update_sql,
+    enqueue_sql,
+    expand_sql,
+    literal,
+    vector_sql,
+)
 
 logger = logging.getLogger("pgsnoop")
+
+# Related events one statement expands per dependency path. Each can reach many roots.
+EXPAND_LIMIT = 1000
 
 
 @dataclass(frozen=True, slots=True)
 class BatchResult:
-    """Events published and events that failed and will be retried, in one worker batch."""
+    """Events published, events that failed and will be retried, and related changes
+    expanded to root events, in one worker batch or, from `drain()`, in total."""
 
     processed: int
     failed: int
+    expanded: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class OutboxLag:
+    """Work waiting for the workers: root events due now, related changes not yet expanded,
+    and the age in seconds of the oldest of them since it was queued, or None."""
+
+    due: int
+    related: int
+    oldest_seconds: float | None
 
 
 def enqueue(
     model: type[Model], object_ids: Iterable[object], *, using: str = DEFAULT_DB_ALIAS
 ) -> None:
-    """Capture a bounded set of IDs on the same connection as the source mutation."""
+    """Capture a bounded set of IDs on the same connection as the source mutation.
+    Listening workers are notified when the transaction commits."""
     ids = list({str(pk) for pk in object_ids})
     if ids:
         with connections[using].cursor() as cursor:
+            queued = enqueue_sql(literal(model._meta.label_lower), "SELECT unnest(%s::text[])")
             cursor.execute(
-                enqueue_sql(literal(model._meta.label_lower), "SELECT unnest(%s::text[])"),
-                [ids],
+                f"WITH queued AS ({queued} RETURNING 1) "
+                "SELECT pg_notify(%s, '') FROM (SELECT FROM queued LIMIT 1) AS found",
+                [ids, CHANNEL],
             )
 
 
@@ -116,6 +147,25 @@ def _process_event(event, using, indexes):
             _write_document(cursor, event, index, rendered)
 
 
+def _expand(using, indexes):
+    """Queue the roots that reach committed related changes and consume those changes."""
+    queue = RelatedEvent.objects.using(using).filter(content_type__in=indexes)
+    if not queue.exists():
+        return 0
+    expanded = 0
+    specs = {label: definition(model, index) for label, (model, index) in indexes.items()}
+    for spec in specs.values():
+        for path in spec.relations:
+            with transaction.atomic(using=using), connections[using].cursor() as cursor:
+                cursor.execute(expand_sql(spec, path, using), [EXPAND_LIMIT])
+                expanded += cursor.fetchone()[0]
+    if not expanded:
+        # Paths an index no longer declares, queued by triggers not yet regenerated.
+        for label, spec in specs.items():
+            queue.filter(content_type=label).exclude(relation__in=list(spec.relations)).delete()
+    return expanded
+
+
 def process_batch(
     *,
     using: str = DEFAULT_DB_ALIAS,
@@ -124,18 +174,19 @@ def process_batch(
     content_types: set[str] | None = None,
     max_event_id: int | None = None,
 ) -> BatchResult:
-    """Claim a batch with row locks and publish and acknowledge each revision atomically."""
+    """Expand committed related changes to root events, then claim a batch of root events
+    with row locks and publish and acknowledge each revision atomically."""
     if not 1 <= batch_size <= 1000:
         raise ValueError("batch_size must be between 1 and 1000.")
     indexes = {
         model._meta.label_lower: (model, index)
         for model, index in registry.indexes.items()
         if index.synchronization == "outbox"
+        and (content_types is None or model._meta.label_lower in content_types)
     }
+    expanded = _expand(using, indexes)
     queue = OutboxEvent.objects.using(using)
     due = queue.filter(available_at__lte=Now(), content_type__in=indexes)
-    if content_types is not None:
-        due = due.filter(content_type__in=content_types)
     if max_event_id is not None:
         due = due.filter(pk__lte=max_event_id)
     processed = failed = 0
@@ -168,4 +219,62 @@ def process_batch(
                 failed += 1
             else:
                 processed += 1
-    return BatchResult(processed, failed)
+    return BatchResult(processed, failed, expanded)
+
+
+def drain(
+    *,
+    using: str = DEFAULT_DB_ALIAS,
+    max_seconds: float | None = None,
+    batch_size: int = 100,
+    max_batches: int | None = None,
+    registry: SearchRegistry = search,
+    content_types: set[str] | None = None,
+) -> BatchResult:
+    """Run `process_batch()` until nothing is due, `max_seconds` have passed or
+    `max_batches` ran, and return the totals. A batch that started runs to its end.
+
+    Call it from any scheduler, such as cron or a task queue, outside a transaction.
+    """
+    deadline = None if max_seconds is None else monotonic() + max_seconds
+    processed = failed = expanded = batches = 0
+    while True:
+        batch = process_batch(
+            using=using, batch_size=batch_size, registry=registry, content_types=content_types
+        )
+        processed += batch.processed
+        failed += batch.failed
+        expanded += batch.expanded
+        batches += 1
+        if (
+            not (batch.processed or batch.failed or batch.expanded)
+            or (max_batches is not None and batches >= max_batches)
+            or (deadline is not None and monotonic() >= deadline)
+        ):
+            return BatchResult(processed, failed, expanded)
+
+
+def lag(*, using: str = DEFAULT_DB_ALIAS, registry: SearchRegistry = search) -> OutboxLag:
+    """Report how far the outbox indexes lag behind their sources, for monitoring."""
+    labels = [
+        model._meta.label_lower
+        for model, index in registry.indexes.items()
+        if index.synchronization == "outbox"
+    ]
+    with connections[using].cursor() as cursor:
+        cursor.execute(
+            f"""
+            SELECT
+                (SELECT count(*) FROM {OUTBOX} WHERE content_type = ANY (%(labels)s)
+                   AND available_at <= statement_timestamp()),
+                (SELECT count(*) FROM {RELATED} WHERE content_type = ANY (%(labels)s)),
+                extract(epoch FROM statement_timestamp() - least(
+                    (SELECT min(queued_at) FROM {OUTBOX} WHERE content_type = ANY (%(labels)s)
+                       AND available_at <= statement_timestamp()),
+                    (SELECT min(queued_at) FROM {RELATED}
+                     WHERE content_type = ANY (%(labels)s))))
+            """,
+            {"labels": labels},
+        )
+        due, related, age = cursor.fetchone()
+    return OutboxLag(due, related, None if age is None else max(0.0, float(age)))

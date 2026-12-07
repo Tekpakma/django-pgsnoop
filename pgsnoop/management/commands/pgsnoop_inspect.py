@@ -5,7 +5,11 @@ from django.db.models import Count, Min, Q
 from django.db.models.functions import Now
 
 from pgsnoop.management.base import IndexCommand
-from pgsnoop.models import OutboxEvent, SearchDocument
+from pgsnoop.models import OutboxEvent, RelatedEvent, SearchDocument
+
+
+def _seconds(age):
+    return round(max(0.0, age.total_seconds()), 3) if age is not None else None
 
 
 class Command(IndexCommand):
@@ -39,9 +43,14 @@ class Command(IndexCommand):
                 )
             )
             age = queue.pop("oldest_pending_age")
-            queue["oldest_pending_age_seconds"] = (
-                round(max(0.0, age.total_seconds()), 3) if age is not None else None
+            queue["oldest_pending_age_seconds"] = _seconds(age)
+            related = (
+                RelatedEvent.objects.using(using)
+                .filter(content_type=label)
+                .aggregate(pending=Count("pk"), oldest=Now() - Min("queued_at"))
             )
+            queue["related_pending"] = related["pending"]
+            queue["oldest_related_age_seconds"] = _seconds(related["oldest"])
             report[label] = {
                 "expected_version": index.schema_version,
                 "versions": versions,
