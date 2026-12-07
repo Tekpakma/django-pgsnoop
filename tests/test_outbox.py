@@ -18,7 +18,7 @@ from pgsnoop import search
 from pgsnoop.maintenance import refresh_index
 from pgsnoop.management.commands import pgsnoop_worker
 from pgsnoop.models import OutboxEvent, RelatedEvent, SearchDocument
-from pgsnoop.outbox import BatchResult, OutboxLag, drain, lag, process_batch
+from pgsnoop.outbox import BatchResult, OutboxLag, drain, enqueue, lag, process_batch
 
 from .catalog.models import Article, Country, Customer, Shipment, Supplier
 from .test_sync import in_thread
@@ -302,6 +302,121 @@ class DeferredFanOutTests(TransactionTestCase):
             worker.result(timeout=10)
         self.assertTrue(all(call.args[1] <= 30 for call in waited.call_args_list))
         self.assertEqual(out.getvalue(), "Processed 1, failed 0, expanded 0\n")
+
+    # Session settings and LISTEN need a session of their own.
+    @tag("direct_connection")
+    def test_notifications_can_be_switched_off(self):
+        received = []
+
+        def write_and_receive():
+            Article.objects.create(owner=1, name="Notified", body="text")
+            enqueue(Article, ["1"])
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT 1")
+
+        with connection.cursor() as cursor:
+            cursor.execute('LISTEN "pgsnoop_outbox"')
+        connection.connection.add_notify_handler(received.append)
+        try:
+            write_and_receive()
+            self.assertEqual(len(received), 2)
+            with connection.cursor() as cursor:
+                cursor.execute("SET pgsnoop.notify = off")
+            write_and_receive()
+            self.assertEqual(len(received), 2)
+        finally:
+            connection.connection.remove_notify_handler(received.append)
+            with connection.cursor() as cursor:
+                cursor.execute("RESET pgsnoop.notify")
+                cursor.execute('UNLISTEN "pgsnoop_outbox"')
+
+
+class LeaseTests(TransactionTestCase):
+    def blocked_renderer(self, article, started, release, renders):
+        index = search.indexes[Article]
+        render = index.render
+
+        def block(instance):
+            renders.append((instance.pk, instance.name))
+            if instance.pk == article.pk and len(renders) == 1:
+                started.set()
+                if not release.wait(10):
+                    raise RuntimeError("Renderer was not released.")
+            return render(instance)
+
+        return patch.object(index, "render", side_effect=block)
+
+    def test_two_workers_never_publish_an_older_revision_over_a_newer_one(self):
+        article = Article.objects.create(owner=1, name="Old title", body="text")
+        started, release, renders = Event(), Event(), []
+        with (
+            self.blocked_renderer(article, started, release, renders),
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            slow = pool.submit(in_thread, process_batch)
+            try:
+                self.assertTrue(started.wait(5))
+                # The leased revision is not due for anyone else.
+                self.assertEqual(process_batch(), BatchResult(0, 0, 0))
+                Article.objects.filter(pk=article.pk).update(name="New title")
+                self.assertEqual(process_batch(), BatchResult(1, 0, 0))
+            finally:
+                release.set()
+            self.assertEqual(slow.result(timeout=5), BatchResult(0, 0, 0, 1))
+        self.assertEqual(renders, [(article.pk, "Old title"), (article.pk, "New title")])
+        self.assertEqual(SearchDocument.objects.get(object_id=article.pk).title, "New title")
+        self.assertFalse(OutboxEvent.objects.exists())
+
+    def test_a_crashed_worker_leaves_its_events_due_after_the_lease(self):
+        article = Article.objects.create(owner=1, name="Crashed", body="text")
+        with (
+            patch("pgsnoop.outbox.LEASE_SECONDS", 0.5),
+            patch.object(search.indexes[Article], "render", side_effect=SystemExit),
+            self.assertRaises(SystemExit),
+        ):
+            process_batch()
+        event = OutboxEvent.objects.get()
+        self.assertEqual((event.revision, event.attempts), (1, 0))
+        self.assertEqual(process_batch(), BatchResult(0, 0, 0))
+        Event().wait(0.6)
+        self.assertEqual(process_batch(), BatchResult(1, 0, 0))
+        self.assertEqual(SearchDocument.objects.get(object_id=article.pk).title, "Crashed")
+
+    def test_a_writer_holding_the_event_neither_waits_nor_is_waited_for(self):
+        article = Article.objects.create(owner=1, name="Draft", body="text")
+        started, release, renders = Event(), Event(), []
+        written, finish = Event(), Event()
+
+        def write_and_roll_back():
+            with transaction.atomic():
+                Article.objects.filter(pk=article.pk).update(name="Abandoned")
+                written.set()
+                if not finish.wait(10):
+                    raise RuntimeError("Writer was not released.")
+                transaction.set_rollback(True)
+
+        with (
+            patch("pgsnoop.outbox.LEASE_SECONDS", 1),
+            self.blocked_renderer(article, started, release, renders),
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            worker = pool.submit(in_thread, process_batch)
+            try:
+                self.assertTrue(started.wait(5))
+                writer = pool.submit(in_thread, write_and_roll_back)
+                self.assertTrue(written.wait(5))
+                release.set()
+                # The worker cannot tell whether the open write will commit and leaves the
+                # event to its lease.
+                self.assertEqual(worker.result(timeout=5), BatchResult(0, 0, 0, 1))
+            finally:
+                release.set()
+                finish.set()
+            writer.result(timeout=5)
+            self.assertEqual(process_batch(), BatchResult(0, 0, 0))
+            Event().wait(1.1)
+            self.assertEqual(process_batch(), BatchResult(1, 0, 0))
+        self.assertEqual(SearchDocument.objects.get(object_id=article.pk).title, "Draft")
 
 
 class RelatedEventMigrationTests(TransactionTestCase):

@@ -1,22 +1,22 @@
 import json
 import logging
 from collections.abc import Iterable
+from contextlib import nullcontext
 from dataclasses import dataclass
-from datetime import timedelta
 from time import monotonic
 
 from django.db import DEFAULT_DB_ALIAS, connections, transaction
 from django.db.models import Model
-from django.db.models.functions import Now
 
 from . import RenderedDocument, SearchRegistry, search
 from .fields import KeywordField
 from .indexing import definition
-from .models import OutboxEvent, RelatedEvent
+from .models import RelatedEvent
 from .trigger_sql import (
     CHANNEL,
     DOCUMENT,
     KEYWORD,
+    NOTIFY_ENABLED,
     OUTBOX,
     RELATED,
     document_update_sql,
@@ -30,16 +30,21 @@ logger = logging.getLogger("pgsnoop")
 
 # Related events one statement expands per dependency path. Each can reach many roots.
 EXPAND_LIMIT = 1000
+# A claimed event is due again after this long, in case its worker died. Renders that take
+# longer may be repeated by another worker, but only the current revision is published.
+LEASE_SECONDS = 60
 
 
 @dataclass(frozen=True, slots=True)
 class BatchResult:
-    """Events published, events that failed and will be retried, and related changes
-    expanded to root events, in one worker batch or, from `drain()`, in total."""
+    """Events published, events that failed and will be retried, related changes expanded
+    to root events, and claimed revisions a newer write replaced before they were
+    published, in one worker batch or, from `drain()`, in total."""
 
     processed: int
     failed: int
     expanded: int = 0
+    superseded: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,7 +68,8 @@ def enqueue(
             queued = enqueue_sql(literal(model._meta.label_lower), "SELECT unnest(%s::text[])")
             cursor.execute(
                 f"WITH queued AS ({queued} RETURNING 1) "
-                "SELECT pg_notify(%s, '') FROM (SELECT FROM queued LIMIT 1) AS found",
+                "SELECT pg_notify(%s, '') FROM (SELECT FROM queued LIMIT 1) AS found "
+                f"WHERE {NOTIFY_ENABLED}",
                 [ids, CHANNEL],
             )
 
@@ -128,23 +134,115 @@ def _write_document(cursor, event, index, rendered):
         )
 
 
-def _process_event(event, using, indexes):
+def _savepoint(using):
+    connection = connections[using]
+    return transaction.atomic(using=using) if connection.in_atomic_block else nullcontext()
+
+
+def _render(event, using, indexes):
+    """Render the current state of an event's object, or None when it no longer exists."""
     model, index = indexes[event.content_type]
     source = model._base_manager.using(using)
     if index.dependencies:
         source = source.select_related(*index.dependencies)
     instance = source.filter(pk=event.object_id).first()
-    with connections[using].cursor() as cursor:
-        if instance is None:
+    if instance is None:
+        return None
+    rendered = index.render(instance)
+    if not isinstance(rendered, RenderedDocument):
+        raise TypeError("An outbox renderer must return RenderedDocument.")
+    return rendered
+
+
+def _publish(event, using, indexes, rendered):
+    """Publish a rendered revision and acknowledge it, if it is still the current one.
+
+    The event row is locked only by the last statement, right before commit, and only if no
+    writer holds it, so a writer never waits for more than that statement. Returns True when
+    published, False when a newer revision replaced it, and None when a writer held the row.
+    """
+    with transaction.atomic(using=using), connections[using].cursor() as cursor:
+        if rendered is None:
             cursor.execute(
                 f"DELETE FROM {DOCUMENT} WHERE content_type = %s AND object_id = %s",
                 [event.content_type, event.object_id],
             )
         else:
-            rendered = index.render(instance)
-            if not isinstance(rendered, RenderedDocument):
-                raise TypeError("An outbox renderer must return RenderedDocument.")
-            _write_document(cursor, event, index, rendered)
+            _write_document(cursor, event, indexes[event.content_type][1], rendered)
+        cursor.execute(
+            f"""
+            WITH current AS (
+                SELECT id, revision FROM {OUTBOX} WHERE id = %s FOR UPDATE SKIP LOCKED
+            ), acknowledged AS (
+                DELETE FROM {OUTBOX} queued USING current
+                WHERE queued.id = current.id AND current.revision = %s
+                RETURNING 1
+            )
+            SELECT (SELECT count(*) FROM current), (SELECT count(*) FROM acknowledged),
+                   EXISTS (SELECT FROM {OUTBOX} WHERE id = %s)
+            """,
+            [event.id, event.revision, event.id],
+        )
+        locked, acknowledged, exists = cursor.fetchone()
+        if acknowledged:
+            return True
+        transaction.set_rollback(True, using=using)
+        return None if exists and not locked else False
+
+
+def _fail(event, using, error):
+    delay = min(3600, 2 ** min(event.attempts + 1, 12))
+    logger.warning(
+        "Indexing %s %s failed (attempt %d); retrying in %d s.",
+        event.content_type,
+        event.object_id,
+        event.attempts + 1,
+        delay,
+        exc_info=True,
+    )
+    # A writer that holds or bumped the revision has made it due again already.
+    with connections[using].cursor() as cursor:
+        cursor.execute(
+            f"""
+            UPDATE {OUTBOX} SET attempts = %s,
+                available_at = statement_timestamp() + %s * interval '1 second',
+                last_error = %s
+            WHERE id IN (
+                SELECT id FROM {OUTBOX} WHERE id = %s AND revision = %s FOR UPDATE SKIP LOCKED
+            )
+            """,
+            [event.attempts + 1, delay, type(error).__name__[:128], event.id, event.revision],
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _Claim:
+    id: int
+    content_type: str
+    object_id: str
+    revision: int
+    attempts: int
+
+
+def _claim(using, labels, batch_size, max_event_id):
+    """Lease due events in one short statement; no row lock outlives it."""
+    with connections[using].cursor() as cursor:
+        cursor.execute(
+            f"""
+            UPDATE {OUTBOX} queued
+            SET available_at = statement_timestamp() + %s * interval '1 second'
+            WHERE queued.id IN (
+                SELECT id FROM {OUTBOX}
+                WHERE available_at <= statement_timestamp() AND content_type = ANY (%s)
+                  AND id <= %s
+                ORDER BY available_at, id LIMIT %s FOR UPDATE SKIP LOCKED
+            )
+            RETURNING queued.id, queued.content_type, queued.object_id, queued.revision,
+                      queued.attempts
+            """,
+            [LEASE_SECONDS, labels, max_event_id or 2**63 - 1, batch_size],
+        )
+        return sorted((_Claim(*row) for row in cursor.fetchall()), key=lambda claim: claim.id)
 
 
 def _expand(using, indexes):
@@ -174,8 +272,8 @@ def process_batch(
     content_types: set[str] | None = None,
     max_event_id: int | None = None,
 ) -> BatchResult:
-    """Expand committed related changes to root events, then claim a batch of root events
-    with row locks and publish and acknowledge each revision atomically."""
+    """Expand committed related changes to root events, then lease a batch of due root
+    events, render each and publish it only if its revision is still current."""
     if not 1 <= batch_size <= 1000:
         raise ValueError("batch_size must be between 1 and 1000.")
     indexes = {
@@ -185,41 +283,32 @@ def process_batch(
         and (content_types is None or model._meta.label_lower in content_types)
     }
     expanded = _expand(using, indexes)
-    queue = OutboxEvent.objects.using(using)
-    due = queue.filter(available_at__lte=Now(), content_type__in=indexes)
-    if max_event_id is not None:
-        due = due.filter(pk__lte=max_event_id)
-    processed = failed = 0
-    with transaction.atomic(using=using):
-        for event in due.select_for_update(skip_locked=True).order_by("available_at", "id")[
-            :batch_size
-        ]:
-            revision = queue.filter(pk=event.pk, revision=event.revision)
-            try:
-                with transaction.atomic(using=using):
-                    _process_event(event, using, indexes)
-                    deleted, _ = revision.delete()
-                    if deleted != 1:
-                        raise RuntimeError("The outbox revision changed during processing.")
-            except Exception as error:
-                delay = min(3600, 2 ** min(event.attempts + 1, 12))
-                logger.warning(
-                    "Indexing %s %s failed (attempt %d); retrying in %d s.",
-                    event.content_type,
-                    event.object_id,
-                    event.attempts + 1,
-                    delay,
-                    exc_info=True,
-                )
-                revision.update(
-                    attempts=event.attempts + 1,
-                    available_at=Now() + timedelta(seconds=delay),
-                    last_error=type(error).__name__[:128],
-                )
-                failed += 1
-            else:
-                processed += 1
-    return BatchResult(processed, failed, expanded)
+    processed = failed = superseded = 0
+    busy = []
+    for event in _claim(using, list(indexes), batch_size, max_event_id):
+        try:
+            # Renderers may query; keep a failure from breaking a caller's transaction.
+            with _savepoint(using):
+                rendered = _render(event, using, indexes)
+            published = _publish(event, using, indexes, rendered)
+        except Exception as error:
+            _fail(event, using, error)
+            failed += 1
+            continue
+        if published is None:
+            # A writer holds the row: it replaces the revision or rolls back meanwhile.
+            busy.append((event, rendered))
+        elif published:
+            processed += 1
+        else:
+            superseded += 1
+    for event, rendered in busy:
+        # Still held: the writer's commit makes the event due; after a rollback, the lease.
+        if _publish(event, using, indexes, rendered):
+            processed += 1
+        else:
+            superseded += 1
+    return BatchResult(processed, failed, expanded, superseded)
 
 
 def drain(
@@ -237,7 +326,7 @@ def drain(
     Call it from any scheduler, such as cron or a task queue, outside a transaction.
     """
     deadline = None if max_seconds is None else monotonic() + max_seconds
-    processed = failed = expanded = batches = 0
+    processed = failed = expanded = superseded = batches = 0
     while True:
         batch = process_batch(
             using=using, batch_size=batch_size, registry=registry, content_types=content_types
@@ -245,13 +334,14 @@ def drain(
         processed += batch.processed
         failed += batch.failed
         expanded += batch.expanded
+        superseded += batch.superseded
         batches += 1
         if (
-            not (batch.processed or batch.failed or batch.expanded)
+            not (batch.processed or batch.failed or batch.expanded or batch.superseded)
             or (max_batches is not None and batches >= max_batches)
             or (deadline is not None and monotonic() >= deadline)
         ):
-            return BatchResult(processed, failed, expanded)
+            return BatchResult(processed, failed, expanded, superseded)
 
 
 def lag(*, using: str = DEFAULT_DB_ALIAS, registry: SearchRegistry = search) -> OutboxLag:

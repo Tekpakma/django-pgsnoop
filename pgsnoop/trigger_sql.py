@@ -14,6 +14,7 @@ OUTBOX = '"pgsnoop_outboxevent"'
 RELATED = '"pgsnoop_relatedevent"'
 # Workers LISTEN on it. PostgreSQL delivers a notification at commit, once per transaction.
 CHANNEL = "pgsnoop_outbox"
+NOTIFY_ENABLED = "current_setting('pgsnoop.notify', true) IS DISTINCT FROM 'off'"
 
 # Shared by writes and maintenance of trigger indexes with relational dependencies.
 RELATION_LOCK = 1641264776325833383
@@ -62,7 +63,8 @@ def enqueue_sql(label, ids):
 
 
 def notify_sql():
-    return f"IF FOUND THEN PERFORM pg_notify({literal(CHANNEL)}, ''); END IF;"
+    # pgsnoop.notify = off skips the notification, e.g. per database or role.
+    return f"IF FOUND AND {NOTIFY_ENABLED} THEN PERFORM pg_notify({literal(CHANNEL)}, ''); END IF;"
 
 
 def vector_sql(parts):

@@ -16,7 +16,7 @@ from django.utils import timezone
 from pgsnoop import SearchOptions, Tier, search
 from pgsnoop.maintenance import _pages
 from pgsnoop.models import OutboxEvent, SearchDocument, SearchKeyword
-from pgsnoop.outbox import enqueue, process_batch
+from pgsnoop.outbox import BatchResult, enqueue, process_batch
 from pgsnoop.strategies import DEFAULT_STRATEGIES, IdentifierMatch
 from pgsnoop.trigger_sql import names
 
@@ -275,15 +275,12 @@ class SynchronizationTests(TransactionTestCase):
         self.assertEqual((hit.title, hit.description), ("Current ledger", "Shareable text"))
         self.assertFalse(OutboxEvent.objects.exists())
 
-    # wait_for_lock() needs the writer's backend PID to stay its session's.
-    @tag("direct_connection")
-    def test_workers_skip_locked_events_and_concurrent_write_gets_its_own_revision(self):
+    def test_writes_do_not_wait_for_a_worker_rendering_their_object(self):
         original = Article.objects.create(owner=1, name="First draft", body="one")
         second = Article.objects.create(owner=1, name="Second draft", body="two")
-        render_started, unblock, writer_started = Event(), Event(), Event()
+        render_started, unblock = Event(), Event()
         index = search.indexes[Article]
         render = index.render
-        writers = {}
 
         def block_first(instance):
             if instance.pk == original.pk:
@@ -292,30 +289,25 @@ class SynchronizationTests(TransactionTestCase):
                     raise RuntimeError("Renderer was not released.")
             return render(instance)
 
-        def writer():
-            with connection.cursor() as cursor:
-                cursor.execute("SELECT pg_backend_pid()")
-                writers["pid"] = cursor.fetchone()[0]
-            writer_started.set()
-            Article.objects.filter(pk=original.pk).update(name="Revised draft")
-
         with patch.object(index, "render", side_effect=block_first):
-            with ThreadPoolExecutor(max_workers=2) as pool:
+            with ThreadPoolExecutor(max_workers=1) as pool:
                 worker = pool.submit(in_thread, lambda: process_batch(batch_size=1))
                 try:
                     self.assertTrue(render_started.wait(5))
-                    self.assertEqual(process_batch().processed, 1)
+                    # Another worker skips the leased event.
+                    self.assertEqual(process_batch(), BatchResult(1, 0, 0))
                     self.assertEqual(find("Second draft")[0].object_id, str(second.pk))
-                    update = pool.submit(in_thread, writer)
-                    self.assertTrue(writer_started.wait(5))
-                    self.assertTrue(wait_for_lock(writers["pid"]))
+                    started = monotonic()
+                    Article.objects.filter(pk=original.pk).update(name="Revised draft")
+                    waited = monotonic() - started
                 finally:
                     unblock.set()
-                self.assertEqual(worker.result(timeout=5).processed, 1)
-                update.result(timeout=5)
+                self.assertLess(waited, 0.1)
+                # The render of the replaced revision is discarded.
+                self.assertEqual(worker.result(timeout=5), BatchResult(0, 0, 0, 1))
         self.assertEqual(OutboxEvent.objects.get().object_id, str(original.pk))
         self.assertEqual(find("First draft"), [])
-        self.assertEqual(process_batch().processed, 1)
+        self.assertEqual(process_batch(), BatchResult(1, 0, 0))
         self.assertEqual(find("Revised draft")[0].object_id, str(original.pk))
 
     @tag("direct_connection")
