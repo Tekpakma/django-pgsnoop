@@ -111,7 +111,7 @@ The model index contains denormalized private data. Give its database access and
 
 ## Performance and release verification
 
-Benchmark the authorization predicates and queries the application will actually use. Include exact identifiers, sparse and broad prefixes, short final-word prefixes, typos, and queries with no authorized matches. Capture `EXPLAIN (ANALYZE, BUFFERS)` for individual tiers and measure end-to-end p95 under concurrent typists. The 100 ms target is a workload objective. Track request count per typing session, cancellation, deadline exhaustion and relevance alongside latency. [Repository benchmark commands](README.md#postgresql-integration-tests-and-benchmark)
+Benchmark the authorization predicates and queries the application will actually use. Include exact identifiers, sparse and broad prefixes, short final-word prefixes, typos, and queries with no authorized matches. Capture `EXPLAIN (ANALYZE, BUFFERS)` for individual tiers and measure end-to-end p95 under concurrent typists. The 100 ms target is a workload objective. Track request count per typing session, cancellation, deadline exhaustion and relevance alongside latency. [Repository benchmark commands](docs/testing.md#benchmark)
 
 In a loopback run against the Django demo on PostgreSQL 15.2, the catalog had 150,012 indexed documents. The client measured HTTP p95 for 50 warm requests per case and concurrency level under the Operations persona. The figures include the local server and JSON overhead. Browser delay, production network latency and deployment capacity require separate measurements.
 
@@ -131,7 +131,7 @@ The demo search endpoint reports `complete`, `prefix`, or `budget_exhausted`. Th
 
 GitLab runs a PostgreSQL test matrix, a Wagtail wheel consumer job, and Django demo and Chromium tests. The browser tests exercise permission revocation against the seeded database, delayed replies after a persona switch, and timeout messaging. The demo's test job is required for publishing. [Playwright GitLab CI documentation](https://playwright.dev/docs/ci#gitlab-ci)
 
-The scheduled load jobs retain results independently of the publish pipeline. The Wagtail job enforces p95 below 100 ms, an incomplete rate below 1%, and zero uncaught PostgreSQL timeouts across its workloads. Database work comes from top-level `pg_stat_statements` counter deltas. The mixed workload includes the writer's work, and the per-search figures divide by completed searches. Statement execution time measures elapsed time inside PostgreSQL. Use host CPU metrics if you need to isolate CPU time. For application monitoring, count `SearchResponse.complete=False` alongside latency and count lookup timeouts independently. [Release benchmark commands](README.md#release-benchmarks)
+The scheduled load jobs retain results independently of the publish pipeline. The Wagtail job enforces p95 below 100 ms, an incomplete rate below 1%, and zero uncaught PostgreSQL timeouts across its workloads. Database work comes from top-level `pg_stat_statements` counter deltas. The mixed workload includes the writer's work, and the per-search figures divide by completed searches. Statement execution time measures elapsed time inside PostgreSQL. Use host CPU metrics if you need to isolate CPU time. For application monitoring, count `SearchResponse.complete=False` alongside latency and count lookup timeouts independently. [Release benchmark commands](docs/testing.md#release-benchmarks)
 
 The Chromium load job measures the display of current server results after actual typing. A local run on 150,000 generated records measured 185.8 ms p95 over 50 hit queries, including the 125 ms typing pause. All 60 typing bursts sent one search request each, and every response completed.
 
@@ -155,7 +155,7 @@ A read-only PostgreSQL 15.2 replay interleaved both paths on 150,031 documents w
 
 ### Wagtail search workload
 
-The opt-in downstream benchmark uses the packaged wheel and the pinned wagtail.org application. It creates a synthetic page tree with drafts and private sections. Every returned ID is checked against Wagtail's `Page.objects.live().public()` queryset. The run exercises permission revocation before load and verifies that the final published revision is visible through `search.lookup()`. [Wagtail benchmark setup](README.md#simulate-a-larger-wagtail-site)
+The opt-in downstream benchmark uses the packaged wheel and the pinned wagtail.org application. It creates a synthetic page tree with drafts and private sections. Every returned ID is checked against Wagtail's `Page.objects.live().public()` queryset. The run exercises permission revocation before load and verifies that the final published revision is visible through `search.lookup()`. [Wagtail benchmark setup](docs/testing.md#simulate-a-larger-wagtail-site)
 
 A local run on Wagtail 8.1 and PostgreSQL 15.2 indexed 150,161 documents, of which 113,813 were public, across a tree with 31 private sections. Latency is measured at the synchronous Python API with a 100 ms search budget and warmed database connections.
 

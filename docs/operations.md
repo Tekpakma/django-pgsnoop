@@ -1,0 +1,74 @@
+# Operations
+
+## Trigger migrations
+
+Generate the synchronization migrations, review them, and apply them.
+
+```sh
+python manage.py pgsnoop_makemigrations
+python manage.py migrate
+python manage.py pgsnoop_rebuild customers.Customer
+```
+
+`pgsnoop_makemigrations` writes one migration per app with frozen, reversible trigger SQL and dependencies on every table that SQL reads. Run it again after changing an index: it removes the previous frozen SQL and installs the new version, and it removes the triggers of unregistered indexes. Use `--check` in CI.
+
+`pgsnoop_sql app.Model` prints the SQL for review. The command renders PostgreSQL column types without connecting, so it also works with SQLite settings.
+
+pgsnoop’s own migrations and the generated trigger migrations run only on PostgreSQL. On other databases they record the model state and create nothing, so a project can keep a SQLite test configuration. Search itself requires PostgreSQL.
+
+## Deployment checks
+
+`check --deploy` reports missing trigger migrations (`pgsnoop.E005`) and, with `--database`, missing, disabled, or out-of-date triggers in the database.
+
+```sh
+python manage.py pgsnoop_makemigrations --check
+python manage.py check --deploy --database default
+```
+
+| Check | Runs with | Reports |
+| --- | --- | --- |
+| `pgsnoop.E001` | `check` | An invalid index registration. |
+| `pgsnoop.E002` | `check --deploy --database` | A database that is not PostgreSQL 14 or newer. |
+| `pgsnoop.E003` | `check --deploy --database` | A missing `pg_trgm` extension. |
+| `pgsnoop.E004` | `check --deploy --database` | Missing, disabled, or out-of-date synchronization triggers. |
+| `pgsnoop.E005` | `check --deploy` | Missing or out-of-date trigger migrations. |
+
+## Workers and maintenance
+
+Run the worker and reconciliation from cron, a process supervisor, or a scheduler of your choice.
+
+```sh
+python manage.py pgsnoop_worker --batch-size 100 --batches 10
+python manage.py pgsnoop_inspect
+python manage.py pgsnoop_reconcile
+python manage.py pgsnoop_rebuild customers.Customer
+```
+
+Reconciliation repairs missing, obsolete, and orphaned documents in batches. Use `pgsnoop_reconcile --full` to refresh existing same-version documents after suspected drift. Rebuild refreshes the selected indexes in place and drains due outbox work up to the captured queue boundary. A rebuild can temporarily hide Python documents that are awaiting refresh. Inspection reports versions, backlog, and retry counts.
+
+Run maintenance outside an existing transaction, on a connection with READ COMMITTED isolation. Reconcile after a trigger-disabled or `TRUNCATE` import, or rebuild if it may have changed existing documents, see [Indexing](indexing.md#limits).
+
+`pgsnoop_inspect --json` reports, per model, `expected_version`, document counts by schema `versions`, and the outbox `pending`, `due` and `failed` counts, `next_attempt`, and `oldest_pending_age_seconds`. The [technical README](https://github.com/Tekpakma/django-pgsnoop/blob/main/TECHNICAL.md#index-writes-and-maintenance) explains how to alert on the queue age.
+
+## Changing an index
+
+When you change indexed fields or synchronization mode, bump `schema_version`. When the generated SQL changes, reverse the old trigger operations and install the newly generated ones in a new migration. Rebuild after deployment. Stop older Python workers during an incompatible renderer rollout. Search omits documents whose schema version differs from the current registration. Deployment checks detect missing extensions and missing, disabled, or out-of-date triggers.
+
+`pgsnoop_makemigrations` writes the migration that removes the old trigger SQL and installs the new version.
+
+## Upgrading pgsnoop
+
+Read the upgrade notes in the [changelog](https://github.com/Tekpakma/django-pgsnoop/blob/main/CHANGELOG.md) before upgrading. A release that changes the generated trigger SQL says so there; regenerate the trigger migrations with `pgsnoop_makemigrations` and apply them. [Stability](stability.md) describes which releases may change the trigger SQL.
+
+## Command reference
+
+All commands that take `app.Model` labels act on every registered index when none is given. `--database` selects the write connection and defaults to `default`.
+
+| Command | Arguments and options |
+| --- | --- |
+| `pgsnoop_makemigrations` | `[app_label ...]`, `--name` (migration name suffix, default `search_triggers`), `--check` (exit with status 1 if migrations are missing), `--dry-run` (show changes only), `--database` (alias whose settings name the tables) |
+| `pgsnoop_sql` | `[app.Model ...]`, `--database`. Prints frozen `RunSQL` operations to copy into an explicit migration. |
+| `pgsnoop_worker` | `[app.Model ...]`, `--batch-size` (1–1000, default 100), `--batches` (1–10000, default 10), `--database`. Processes due Python indexing revisions; safe to run from cron or concurrently. |
+| `pgsnoop_inspect` | `[app.Model ...]`, `--json`, `--database` |
+| `pgsnoop_reconcile` | `[app.Model ...]`, `--batch-size` (1–10000, default 500), `--full`, `--database` |
+| `pgsnoop_rebuild` | `[app.Model ...]`, `--batch-size` (default 500), `--database`. Always refreshes all documents and then drains due outbox revisions of the selected indexes. |
