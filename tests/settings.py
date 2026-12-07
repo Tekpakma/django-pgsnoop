@@ -26,6 +26,13 @@ DATABASES = {
     }
 }
 DATABASES["search"] = {**DATABASES["default"], "TEST": {"MIRROR": "default"}}
+# Search runs in a transaction instead of combined messages. Tests point it at the test
+# database themselves (tests/test_binding.py), since a TEST MIRROR replaces its OPTIONS.
+DATABASES["server_binding"] = {
+    **DATABASES["default"],
+    "OPTIONS": {"server_side_binding": True},
+    "TEST": {"MIRROR": "default"},
+}
 # Migrations must apply on other databases without creating PostgreSQL-only schema.
 DATABASES["sqlite"] = {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
