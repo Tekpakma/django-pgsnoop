@@ -136,8 +136,6 @@ test_coverage:
 # Tests tagged direct_connection inspect their own PostgreSQL session and are left out.
 test_pgbouncer:
   extends: .integration-test
-  # New and not run in CI yet. Make it blocking once it has passed.
-  allow_failure: true
   services:
     - name: postgres:18
       alias: postgres
