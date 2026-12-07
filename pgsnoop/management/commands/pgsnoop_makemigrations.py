@@ -24,7 +24,8 @@ class Command(BaseCommand):
             "--database", default=DEFAULT_DB_ALIAS, help="Alias whose settings name the tables."
         )
 
-    def handle(self, *app_labels, **options):
+    def handle(self, *args, **options):
+        app_labels = options["app_label"]
         loader = MigrationLoader(None, ignore_no_migrations=True)
         try:
             changes, related = pending_changes(using=options["database"], loader=loader)
