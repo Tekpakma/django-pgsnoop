@@ -2,10 +2,18 @@
 
 import os
 from pathlib import Path
+from secrets import token_urlsafe
 
-SECRET_KEY = "local-pgsnoop-demo"
-DEBUG = True
-ALLOWED_HOSTS = ["localhost", "127.0.0.1"]
+SECRET_KEY = token_urlsafe(48)
+DEBUG = False
+ALLOWED_HOSTS = ["localhost", "127.0.0.1", "[::1]"]
+MIDDLEWARE = [
+    "django.middleware.security.SecurityMiddleware",
+    "demo.access.loopback_only",
+    "django.middleware.csrf.CsrfViewMiddleware",
+    "django.middleware.clickjacking.XFrameOptionsMiddleware",
+]
+DATA_UPLOAD_MAX_MEMORY_SIZE = 512 * 1024
 ROOT_URLCONF = "demo.urls"
 INSTALLED_APPS = [
     "django.contrib.postgres",
@@ -17,13 +25,15 @@ INSTALLED_APPS = [
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 USE_TZ = True
 
+DEMO_SOCKET = os.environ.get("PGSNOOP_DEMO_SOCKET")
 DATABASES = {
     "default": {
         "ENGINE": "django.db.backends.postgresql",
-        "NAME": "pgsnoop_playground",
-        "USER": "pgsnoop_demo",
-        "HOST": os.environ["PGSNOOP_DEMO_SOCKET"],
-        "PORT": "5432",
+        "NAME": "pgsnoop_playground" if DEMO_SOCKET else os.environ.get("PGDATABASE", "pgsnoop"),
+        "USER": "pgsnoop_demo" if DEMO_SOCKET else os.environ.get("PGUSER", ""),
+        "PASSWORD": "" if DEMO_SOCKET else os.environ.get("PGPASSWORD", ""),
+        "HOST": DEMO_SOCKET or os.environ.get("PGHOST", "127.0.0.1"),
+        "PORT": "5432" if DEMO_SOCKET else os.environ.get("PGPORT", "5432"),
     }
 }
 

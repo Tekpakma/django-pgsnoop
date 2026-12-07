@@ -5,9 +5,10 @@
 runs on Django's synchronous connection here and on an asyncio connection in `aio`.
 """
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
+from functools import cached_property
 from itertools import islice
 from math import isfinite
 from time import monotonic
@@ -17,13 +18,35 @@ from django.conf import settings
 from django.core.exceptions import EmptyResultSet
 from django.db import OperationalError, connections, transaction
 from django.db.models import Case, IntegerField, Q, Subquery, Value, When
+from psycopg.errors import QueryCanceled
 
-from .authorization import authorized_documents, checked_queryset, compiled_filter
+from .authorization import (
+    authorized_documents,
+    checked_queryset,
+    compiled_filter,
+    query_cancelled,
+    queryset_keys,
+    resolve_scopes,
+)
 from .fields import MAX_FIELD_BOOST, KeywordField
 from .models import SearchDocument
-from .statements import Statement, instances_statement, values_statement
-from .strategies import DEFAULT_STRATEGIES, IdentifierMatch
-from .types import SearchContext, SearchOptions, SearchQueryInput, SearchResult
+from .scope_first import keyed_documents, scope_keys, scoped_statement
+from .statements import RESULT_ORDER, Statement, instances_statement, values_statement
+from .strategies import (
+    DEFAULT_STRATEGIES,
+    FullTextMatch,
+    FullTextPrefixMatch,
+    FuzzyMatch,
+    IdentifierMatch,
+)
+from .types import (
+    SearchContext,
+    SearchOptions,
+    SearchQueryInput,
+    SearchResponse,
+    SearchResult,
+    Tier,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,9 +105,12 @@ class Messages:
         self.settings.update(operation.settings)
 
     def sql(self, statement):
-        if not self.settings:
+        settings = self.settings
+        if statement.optional_timeout_ms is not None:
+            settings = {**settings, "statement_timeout": str(statement.optional_timeout_ms)}
+        if not settings:
             return statement.sql, statement.params
-        _, (prefix, params) = configure_sql(Configure(self.settings, cap_timeout=True))
+        _, (prefix, params) = configure_sql(Configure(settings, cap_timeout=True))
         return f"{prefix}; {statement.sql}", (*params, *statement.params)
 
 
@@ -119,6 +145,12 @@ class _Budget:
             if self.options.jit is not None:
                 changes["jit"] = "on" if self.options.jit else "off"
         return changes
+
+    def fuzzy_timeout(self):
+        timeout = self.options.fuzzy_supplement_timeout_ms
+        if timeout is not None and monotonic() + timeout / 1000 < self.end:
+            return timeout
+        return None
 
 
 def _provider_results(provider, hits, limit):
@@ -160,24 +192,20 @@ def _inputs(query, limit, options):
     return query.strip(), options
 
 
-_RESULT_ORDER = ("-_score", "-_priority", "content_type", "object_id")
-
-
 def _matching_rows(match, documents, priority, limit):
     return (
         documents.filter(match.predicate)
         .annotate(_score=match.score, _priority=priority)
-        .order_by(*_RESULT_ORDER)
+        .order_by(*RESULT_ORDER)
         .values(
             "content_type", "object_id", "title", "description", "metadata", "_score", "_priority"
         )
     )[:limit]
 
 
-def _highest_prefix_rows(match, documents, scopes, filters, limit):
+def _constant_score_rows(match, documents, scopes, filters, limit):
     # The score and model priority are constant within each branch. PostgreSQL can
     # walk the object ID index in the final tie order and stop after enough visible hits.
-    # Only current schema versions are eligible, so a model must declare this boost.
     branches = [
         _matching_rows(
             match,
@@ -186,15 +214,40 @@ def _highest_prefix_rows(match, documents, scopes, filters, limit):
             limit,
         )
         for model, entry in scopes.items()
-        if any(
-            isinstance(field, KeywordField) and field.boost == MAX_FIELD_BOOST
-            for field in entry[0].fields().values()
-        )
     ]
     if not branches:
         return None
     first, *rest = branches
-    return first.union(*rest, all=True).order_by(*_RESULT_ORDER)[:limit] if rest else first
+    return first.union(*rest, all=True).order_by(*RESULT_ORDER)[:limit] if rest else first
+
+
+def _highest_prefix_rows(match, documents, scopes, filters, limit):
+    # Only current schema versions are eligible, so a model must declare this boost.
+    strongest = {
+        model: entry
+        for model, entry in scopes.items()
+        if any(
+            isinstance(field, KeywordField) and field.boost == MAX_FIELD_BOOST
+            for field in entry[0].fields().values()
+        )
+    }
+    return _constant_score_rows(match, documents, strongest, filters, limit)
+
+
+def _word_prefix_probe(match, documents, groups, limit):
+    branches = []
+    window = min(2048, 128 * limit, 8192 // len(groups))
+    for label, priority in groups:
+        head = (
+            SearchDocument.objects.using(documents.db)
+            .filter(content_type=label)
+            .order_by("object_id")
+            .values("pk")[:window]
+        )
+        bounded = documents.filter(content_type=label, pk__in=Subquery(head))
+        branches.append(_matching_rows(match, bounded, Value(priority), limit))
+    first, *rest = branches
+    return first.union(*rest, all=True) if rest else first
 
 
 def _results(rows, strategy, indexes):
@@ -252,6 +305,7 @@ class SearchPlan:
         self.hydrate, self.nested = hydrate, nested
         self.filters = filters = filters or {}
         self.results: list[SearchResult] = []
+        self.complete = True
         scopes = {}
         for model, policy in policies.items():
             scope = checked_queryset(policy, model, using)
@@ -293,6 +347,7 @@ class SearchPlan:
                 if not provider.deferred:
                     self.provider_tiers[provider.tier].append(provider)
         self.budget = _Budget(options)
+        self._scope_overflow = False
 
     @property
     def empty(self):
@@ -302,10 +357,20 @@ class SearchPlan:
     def uses_database(self):
         return bool(self.db_tiers)
 
+    def response(self):
+        return SearchResponse(self.results, complete=self.complete)
+
+    def _has_time(self):
+        if monotonic() >= self.budget.end:
+            self.complete = False
+            return False
+        return True
+
     def _arm(self):
         first = not self.budget.started
         changes = self.budget.arm()
         if changes is None:
+            self.complete = False
             return False
         self.budget.started = True
         if changes:
@@ -315,27 +380,102 @@ class SearchPlan:
                 self.budget.previous.update(previous)
         return True
 
-    @staticmethod
-    def _fetch(statement: Statement | None):
+    def _fetch(self, statement: Statement | None, *, optional_timeout_ms: int | None = None):
         if statement is None:
             return []
-        return (yield statement)
+        if optional_timeout_ms is not None:
+            statement = replace(statement, optional_timeout_ms=optional_timeout_ms)
+        rows = yield statement
+        if rows is None:
+            self.complete = False
+            return []
+        return rows
+
+    @cached_property
+    def _scope_keys(self):
+        return scope_keys(self.scopes)
+
+    def _ranked_matches(self, match, limit, *, scope_first=False, optional_timeout_ms=None):
+        statement = values_statement(_matching_rows(match, self.authorized, self.priority, limit))
+        if statement is None:
+            return []
+        keys = self._scope_keys if scope_first and not self._scope_overflow else None
+        bounded = None
+        if keys is not None:
+            by_key = values_statement(
+                _matching_rows(match, keyed_documents(self.authorized), self.priority, 1)
+            )
+            if by_key is not None:
+                bounded = scoped_statement(statement, by_key, keys, limit)
+        if not (yield from self._arm()):
+            return []
+        rows = yield from self._fetch(bounded or statement, optional_timeout_ms=optional_timeout_ms)
+        if bounded is not None and rows:
+            self._scope_overflow, *rows = rows
+        return rows
+
+    def _short_word_prefix(self, match, limit):
+        if not (yield from self._arm()):
+            return []
+        groups = sorted(
+            ((label, index.priority) for label, (_, index) in self.by_label.items()),
+            key=lambda group: (-group[1], group[0]),
+        )
+        probe = _word_prefix_probe(match, self.authorized, groups, limit)
+        rows = yield from self._fetch(values_statement(probe))
+        counts = Counter(row["content_type"] for row in rows)
+        ahead = []
+        for label, _ in groups:
+            if counts[label] >= limit:
+                # This model fills the page from its first IDs. Only earlier models
+                # can improve the page, so avoid ranking the rest of this model.
+                selected = [row for row in rows if row["content_type"] == label]
+                if ahead and (yield from self._arm()):
+                    candidates = self.authorized.filter(content_type__in=ahead)
+                    indexed = _matching_rows(match, candidates, self.priority, limit)
+                    selected.extend((yield from self._fetch(values_statement(indexed))))
+                return selected
+            ahead.append(label)
+        if not (yield from self._arm()):
+            return []
+        indexed = _matching_rows(match, self.authorized, self.priority, limit)
+        return (yield from self._fetch(values_statement(indexed)))
 
     def steps(self):
         query, budget = self.query, self.budget
+        words = query.rsplit(maxsplit=1)
+        last_word = words[-1]
+        can_probe_scope = len(self.scopes) > 1 and len(words) == 2 and len(last_word) > 4
         selected_before = None
-        for tier in sorted(self.db_tiers.keys() | self.provider_tiers.keys()):
+        tiers = sorted(self.db_tiers.keys() | self.provider_tiers.keys())
+        for tier in tiers:
             remaining = self.limit - len(self.results)
-            if remaining <= 0 or monotonic() >= budget.end:
+            if remaining <= 0 or not self._has_time():
                 break
-            if selected_before is not None and self.db_tiers[tier]:
+            strategies = self.db_tiers[tier]
+            providers = self.provider_tiers[tier]
+            if selected_before is not None and strategies:
                 # Exclude earlier results only when another database tier runs.
                 self.documents = self.documents.exclude(selected_before)
                 self.authorized = self.authorized.exclude(selected_before)
                 self.base_documents = self.base_documents.exclude(selected_before)
                 selected_before = None
             candidates = {}
-            for strategy in self.db_tiers[tier]:
+            for strategy in strategies:
+                supplemental = False
+                if type(strategy) is FuzzyMatch:
+                    supplemental = any(hit.model is not None for hit in self.results)
+                    if supplemental and (
+                        strategy.fallback_only
+                        or (
+                            len(last_word) < strategy.min_length
+                            and any(
+                                hit.model is not None and hit.tier == Tier.FULL_TEXT_PREFIX
+                                for hit in self.results
+                            )
+                        )
+                    ):
+                        continue
                 match = strategy.match(self.search_query, self.documents, limit=remaining)
                 if match is None:
                     continue
@@ -366,18 +506,30 @@ class SearchPlan:
                         )
                         if highest is not None:
                             rows = yield from self._fetch(values_statement(highest))
-                if len(rows) < remaining and (yield from self._arm()):
-                    rows = yield from self._fetch(
-                        values_statement(
-                            _matching_rows(match, self.authorized, self.priority, remaining)
-                        )
+                if type(strategy) is FullTextPrefixMatch and len(last_word) <= 4:
+                    rows = yield from self._short_word_prefix(match, remaining)
+                elif len(rows) < remaining:
+                    scope_first = (
+                        can_probe_scope
+                        and type(strategy) in (FullTextMatch, FullTextPrefixMatch, FuzzyMatch)
+                        and not any(hit.model is not None for hit in self.results)
                     )
+                    rows = yield from self._ranked_matches(
+                        match,
+                        remaining,
+                        scope_first=scope_first,
+                        optional_timeout_ms=budget.fuzzy_timeout() if supplemental else None,
+                    )
+                    if type(strategy) is FuzzyMatch and not supplemental and not rows:
+                        fallback = strategy._whole_word_match(self.search_query)
+                        if fallback is not None:
+                            rows = yield from self._ranked_matches(fallback, remaining)
                 for result in _results(rows, strategy, self.by_label):
                     key = (result.model, result.object_id)
                     if key not in candidates or result.score > candidates[key].score:
                         candidates[key] = result
-            for provider in self.provider_tiers[tier]:
-                if monotonic() >= budget.end:
+            for provider in providers:
+                if not self._has_time():
                     break
                 hits = yield ProviderCall(provider, query, self.context, remaining)
                 for result in _provider_results(provider, hits, remaining):
@@ -387,6 +539,17 @@ class SearchPlan:
             )
             selected = ranked[:remaining]
             self.results.extend(selected)
+            if (
+                self.complete
+                and remaining > 1
+                and len(selected) == len(self.results) == 1
+                and not providers
+                and len(strategies) == 1
+                and type(strategy := strategies[0]) is IdentifierMatch
+                and strategy.stop_on_unique
+            ):
+                # The exact tier has already checked uniqueness within the authorized scope.
+                break
             selected_by_model = defaultdict(list)
             for result in selected:
                 if result.model:
@@ -414,10 +577,10 @@ class SearchPlan:
             source = (
                 model._base_manager.using(self.using)
                 .filter(pk__in=ids)
-                .filter(pk__in=Subquery(scope.values("pk")))
+                .filter(pk__in=queryset_keys(scope))
             )
             if model in self.filters:
-                source = source.filter(pk__in=Subquery(self.filters[model].values("pk")))
+                source = source.filter(pk__in=queryset_keys(self.filters[model]))
             found = yield from self._fetch(instances_statement(source))
             instances[model] = {str(instance.pk): instance for instance in found}
         self.results = [
@@ -429,14 +592,37 @@ class SearchPlan:
         ]
 
 
+def configure_optional_timeout(statement: Statement) -> Configure:
+    return Configure({"statement_timeout": str(statement.optional_timeout_ms)}, cap_timeout=True)
+
+
+def _query(statement, connection, messages):
+    sql, params = messages.sql(statement) if messages else (statement.sql, statement.params)
+    with connection.cursor() as cursor:
+        cursor.execute(sql, params)
+        while cursor.nextset():
+            pass
+        return statement.decode(cursor.fetchall())
+
+
 def _perform(operation, connection, messages):
     if isinstance(operation, Statement):
-        sql, params = messages.sql(operation) if messages else (operation.sql, operation.params)
-        with connection.cursor() as cursor:
-            cursor.execute(sql, params)
-            while cursor.nextset():
-                pass
-            return operation.decode(cursor.fetchall())
+        if operation.optional_timeout_ms is None:
+            return _query(operation, connection, messages)
+        try:
+            if messages:
+                # The statement and its local timeout share an implicit transaction.
+                return _query(operation, connection, messages)
+            # A savepoint restores the normal timeout and isolates a cancelled read.
+            with transaction.atomic(using=connection.alias):
+                _perform(configure_optional_timeout(operation), connection, None)
+                rows = _query(operation, connection, None)
+                transaction.set_rollback(True, using=connection.alias)
+                return rows
+        except OperationalError as error:
+            if not query_cancelled(error):
+                raise
+            return None
     if isinstance(operation, Configure):
         if messages:
             messages.configure(operation)
@@ -459,25 +645,27 @@ def execute(
     query,
     context,
     *,
-    models,
-    filters,
-    limit,
-    using,
-    options,
-    strategies,
-    include_providers,
-    hydrate,
-    embedding,
+    models=None,
+    filters=None,
+    limit=20,
+    using=None,
+    options=None,
+    strategies=None,
+    include_providers=None,
+    hydrate=False,
+    embedding=None,
 ):
     prepared = prepare(registry, query, limit, options, using, models)
     if prepared is None:
-        return []
+        return SearchResponse([])
     query, options, using, sources = prepared
     connection = connections[using]
-    policies = {
-        model: registry.indexes[model].scope_queryset(source, context)
-        for model, source in sources.items()
-    }
+    try:
+        policies = resolve_scopes(registry, sources, context, using)
+    except (OperationalError, QueryCanceled) as error:
+        if not query_cancelled(error):
+            raise
+        return SearchResponse([], complete=False)
     plan = SearchPlan(
         registry,
         query,
@@ -495,7 +683,7 @@ def execute(
         nested=connection.in_atomic_block,
     )
     if plan.empty:
-        return []
+        return plan.response()
     return run_plan(plan)
 
 
@@ -525,9 +713,10 @@ def run_plan(plan):
             except StopIteration:
                 pass
     except OperationalError as error:
-        if getattr(error.__cause__, "sqlstate", None) != "57014":
+        if not query_cancelled(error):
             raise
-    return plan.results
+        plan.complete = False
+    return plan.response()
 
 
 def deferred_providers(registry):

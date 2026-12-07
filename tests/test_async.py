@@ -2,13 +2,14 @@ from dataclasses import dataclass
 from functools import wraps
 from unittest.mock import patch
 
-from django.db.models import FloatField, Q
+from django.db.models import BooleanField, F, FloatField, Q, Window
 from django.db.models.expressions import RawSQL
+from django.db.models.functions import RowNumber
 from django.test import TransactionTestCase
 
-from pgsnoop import ProviderHit, SearchContext, SearchOptions, Tier, search
+from pgsnoop import LookupTimeout, ProviderHit, SearchContext, SearchOptions, Tier, search
 from pgsnoop.aio import aclose
-from pgsnoop.strategies import DEFAULT_STRATEGIES, Match
+from pgsnoop.strategies import DEFAULT_STRATEGIES, FuzzyMatch, IdentifierMatch, Match
 
 from .catalog.models import Contract, Customer, Permission
 
@@ -62,6 +63,14 @@ class AsyncSearchTests(TransactionTestCase):
         for arguments in [
             {"query": "nordwind"},
             {"query": "nordwind", "limit": 2},
+            {
+                "query": "nordwind",
+                "strategies": (IdentifierMatch(stop_on_unique=True), *DEFAULT_STRATEGIES[1:]),
+            },
+            {
+                "query": "nordwind",
+                "strategies": (*DEFAULT_STRATEGIES[:-1], FuzzyMatch(fallback_only=True)),
+            },
             {"query": "nordwind", "models": [Customer], "filters": filters},
             {"query": "CX", "strategies": [DEFAULT_STRATEGIES[1]]},
             {"query": "freight nordwind"},
@@ -92,6 +101,20 @@ class AsyncSearchTests(TransactionTestCase):
         self.assertEqual([row.title for row in rows], ["Nordwind secret", "Northern Shipping"])
 
     @closing_pools
+    async def test_window_policy_is_applied_before_document_matching(self):
+        async def scope(queryset, context):
+            return queryset.alias(position=Window(RowNumber(), order_by=F("pk").asc())).filter(
+                position=1
+            )
+
+        with patch.object(search.indexes[Customer], "ascope_queryset", side_effect=scope):
+            results = await search.asearch(query="CX-9", context=CONTEXT, models=[Customer])
+            references = [(Customer, self.exact.pk), (Customer, self.hidden.pk)]
+            hits = await search.alookup(references=references, context=CONTEXT)
+            self.assertEqual(results, [])
+            self.assertEqual([hit.object_id for hit in hits], [str(self.exact.pk)])
+
+    @closing_pools
     async def test_hydrates_instances_natively_and_sees_permission_changes(self):
         rows = await search.asearch(
             query="nordwind", context=CONTEXT, models=[Customer, Contract], hydrate=True
@@ -112,14 +135,50 @@ class AsyncSearchTests(TransactionTestCase):
     async def test_timeout_keeps_completed_tiers(self):
         for name in ("combined", "transaction"):
             with mode(name):
-                hits = await search.asearch(
+                response = await search.asearch_response(
                     query="NORDWIND",
                     context=CONTEXT,
                     strategies=[DEFAULT_STRATEGIES[0], SlowMatch()],
                     limit=2,
                     options=SearchOptions(timeout_ms=200, jit=False),
                 )
-                self.assertEqual(keys(hits), [(Customer, str(self.exact.pk), Tier.IDENTIFIER, 10)])
+                self.assertEqual(
+                    keys(response.results), [(Customer, str(self.exact.pk), Tier.IDENTIFIER, 10)]
+                )
+                self.assertFalse(response.complete)
+
+    @closing_pools
+    async def test_supplemental_fuzzy_timeout_allows_hydration_in_both_modes(self):
+        slow = Match(Q(), RawSQL("(SELECT 1.0 FROM pg_sleep(0.2))", [], FloatField()))
+        for name in ("combined", "transaction"):
+            await aclose()
+            with (
+                self.subTest(mode=name),
+                mode(name),
+                patch.object(FuzzyMatch, "match", return_value=slow),
+            ):
+                response = await search.asearch_response(
+                    query="NORDWIND",
+                    context=CONTEXT,
+                    models=[Customer],
+                    strategies=[IdentifierMatch(), FuzzyMatch()],
+                    options=SearchOptions(timeout_ms=1000, fuzzy_supplement_timeout_ms=10),
+                    hydrate=True,
+                )
+                self.assertEqual([hit.instance for hit in response.results], [self.exact])
+                self.assertFalse(response.complete)
+
+    async def test_async_lookup_uses_the_database_deadline_and_can_retry(self):
+        async def scope(queryset, context):
+            return queryset.filter(RawSQL("(SELECT true FROM pg_sleep(0.5))", [], BooleanField()))
+
+        arguments = {"references": [(Customer, self.exact.pk)], "context": CONTEXT}
+        with patch.object(search.indexes[Customer], "ascope_queryset", side_effect=scope):
+            with self.assertRaises(LookupTimeout):
+                await search.alookup(**arguments)
+        self.assertEqual(
+            [hit.title for hit in await search.alookup(**arguments)], [self.exact.name]
+        )
 
     @closing_pools
     async def test_retries_once_when_a_pooled_connection_was_closed(self):

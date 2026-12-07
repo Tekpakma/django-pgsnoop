@@ -1,4 +1,6 @@
+import json
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from io import StringIO
 from threading import Event
 from time import monotonic
@@ -12,14 +14,15 @@ from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
 from pgsnoop import SearchOptions, Tier, search
+from pgsnoop.maintenance import _pages
 from pgsnoop.models import OutboxEvent, SearchDocument, SearchKeyword
 from pgsnoop.outbox import enqueue, process_batch
-from pgsnoop.strategies import DEFAULT_STRATEGIES
+from pgsnoop.strategies import DEFAULT_STRATEGIES, IdentifierMatch
 from pgsnoop.trigger_sql import names
 
 from .catalog.models import Article, Contract, Country, Customer, Region
 from .test_async import SlowMatch
-from .test_search import find
+from .test_search import CONTEXT, find
 
 
 def in_thread(fn):
@@ -207,6 +210,67 @@ class SynchronizationTests(TransactionTestCase):
         self.assertFalse(SearchDocument.objects.exists())
         self.assertEqual(process_batch().processed, 1)
 
+    def test_outbox_age_survives_retries_and_new_revisions(self):
+        article = Article.objects.create(owner=1, name="Pending article")
+        started = timezone.now() - timedelta(minutes=5)
+        OutboxEvent.objects.update(queued_at=started)
+        with patch.object(search.indexes[Article], "render", side_effect=ValueError):
+            self.assertEqual(process_batch().failed, 1)
+        Article.objects.filter(pk=article.pk).update(name="Revised article")
+        self.assertEqual(OutboxEvent.objects.get().queued_at, started)
+
+        out = StringIO()
+        call_command("pgsnoop_inspect", "catalog.Article", "--json", stdout=out)
+        queue = json.loads(out.getvalue())["catalog.article"]
+        self.assertEqual((queue["pending"], queue["due"], queue["failed"]), (1, 1, 0))
+        self.assertGreaterEqual(queue["oldest_pending_age_seconds"], 300)
+
+        call_command("pgsnoop_worker", "catalog.Article", stdout=StringIO())
+        out = StringIO()
+        call_command("pgsnoop_inspect", "catalog.Article", "--json", stdout=out)
+        queue = json.loads(out.getvalue())["catalog.article"]
+        self.assertEqual(queue["pending"], 0)
+        self.assertIsNone(queue["oldest_pending_age_seconds"])
+
+    def test_rebuild_recovers_a_worker_backlog_while_source_writes_continue(self):
+        article = Article.objects.create(owner=2, name="Private ledger", body="Private text")
+        Article.objects.create(owner=1, name="Second article")
+        self.assertEqual(process_batch().processed, 2)
+        Article.objects.filter(pk=article.pk).update(owner=1, name="Pending ledger")
+        references = [(Article, article.pk)]
+        self.assertEqual(search.lookup(references=references, context=CONTEXT), [])
+        batch_committed, resume = Event(), Event()
+
+        def pause_between_batches(queryset, key, batch_size):
+            for ids in _pages(queryset, key, batch_size):
+                yield ids
+                if queryset.model is Article and not batch_committed.is_set():
+                    batch_committed.set()
+                    if not resume.wait(10):
+                        raise RuntimeError("Rebuild was not released.")
+
+        def rebuild():
+            call_command("pgsnoop_rebuild", "catalog.Article", "--batch-size=1", stdout=StringIO())
+
+        with (
+            patch("pgsnoop.maintenance._pages", side_effect=pause_between_batches),
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            rebuilt = pool.submit(in_thread, rebuild)
+            try:
+                self.assertTrue(batch_committed.wait(5))
+                Article.objects.filter(pk=article.pk).update(
+                    name="Current ledger", body="Shareable text"
+                )
+                self.assertEqual(search.lookup(references=references, context=CONTEXT), [])
+            finally:
+                resume.set()
+            rebuilt.result(timeout=5)
+
+        (hit,) = search.lookup(references=references, context=CONTEXT)
+        self.assertEqual((hit.title, hit.description), ("Current ledger", "Shareable text"))
+        self.assertFalse(OutboxEvent.objects.exists())
+
     def test_workers_skip_locked_events_and_concurrent_write_gets_its_own_revision(self):
         original = Article.objects.create(owner=1, name="First draft", body="one")
         second = Article.objects.create(owner=1, name="Second draft", body="two")
@@ -321,6 +385,20 @@ class SynchronizationTests(TransactionTestCase):
 
 
 class AutocommitSearchTests(TransactionTestCase):
+    def test_unique_identifier_stops_after_one_statement_at_the_normal_page_size(self):
+        customer = Customer.objects.create(name="Visible", owner=1, business_id="CP-1234")
+        Contract.objects.create(title="Private duplicate", owner=2, number="CP-1234")
+        Customer.objects.create(name="Related", owner=1, business_id="CP-1234-B")
+        with CaptureQueriesContext(connection) as captured:
+            response = search.search_response(
+                query="CP-1234",
+                context=CONTEXT,
+                strategies=(IdentifierMatch(stop_on_unique=True), *DEFAULT_STRATEGIES[1:]),
+            )
+        self.assertTrue(response.complete)
+        self.assertEqual([hit.object_id for hit in response.results], [str(customer.pk)])
+        self.assertEqual(len(captured), 1)
+
     def test_each_statement_carries_its_settings_in_one_message(self):
         Customer.objects.create(name="Visible", owner=1, business_id="CP-1234")
         with connection.cursor() as cursor:
@@ -339,14 +417,25 @@ class AutocommitSearchTests(TransactionTestCase):
 
     def test_timeout_in_the_same_message_cancels_and_keeps_completed_tiers(self):
         customer = Customer.objects.create(name="Visible", owner=1, business_id="CP-1234")
-        hits = find(
-            "CP-1234",
+        Customer.objects.create(name="Slow-tier candidate", owner=1)
+        response = search.search_response(
+            query="CP-1234",
+            context=CONTEXT,
             strategies=[DEFAULT_STRATEGIES[0], SlowMatch()],
             limit=2,
             options=SearchOptions(timeout_ms=200, jit=False),
         )
+        self.assertEqual([hit.object_id for hit in response.results], [str(customer.pk)])
+        self.assertFalse(response.complete)
+        self.assertEqual(Customer.objects.count(), 2)
+
+    def test_lookup_carries_the_deadline_in_the_same_message(self):
+        customer = Customer.objects.create(name="Visible", owner=1)
+        with CaptureQueriesContext(connection) as captured:
+            hits = search.lookup(references=[(Customer, customer.pk)], context=CONTEXT)
         self.assertEqual([hit.object_id for hit in hits], [str(customer.pk)])
-        self.assertEqual(Customer.objects.count(), 1)
+        self.assertEqual(len(captured), 1)
+        self.assertIn("set_config('statement_timeout'", captured[0]["sql"])
 
 
 class DedicatedAliasTests(TransactionTestCase):

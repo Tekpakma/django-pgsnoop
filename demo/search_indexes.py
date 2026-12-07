@@ -22,6 +22,10 @@ PAGES = (
 )
 
 
+def visible_pages(context: SearchContext) -> Iterable[ProviderHit]:
+    return (hit for hit in PAGES if hit.key != "manifest" or can_view_manifest(context))
+
+
 class PlaygroundCommands:
     key = "workspace"
     tier = Tier.TITLE_PREFIX
@@ -29,10 +33,7 @@ class PlaygroundCommands:
 
     def search(self, query: str, context: SearchContext, *, limit: int) -> Iterable[ProviderHit]:
         authorized = (
-            hit
-            for hit in PAGES
-            if (hit.key != "manifest" or can_view_manifest(context))
-            and query.casefold() in hit.title.casefold()
+            hit for hit in visible_pages(context) if query.casefold() in hit.title.casefold()
         )
         return tuple(sorted(authorized, key=lambda hit: hit.key))[:limit]
 

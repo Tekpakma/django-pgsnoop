@@ -1,8 +1,8 @@
 from django.contrib.postgres.indexes import GinIndex
-from django.contrib.postgres.lookups import TrigramWordSimilar
+from django.contrib.postgres.lookups import TrigramStrictWordSimilar, TrigramWordSimilar
 from django.contrib.postgres.search import SearchVectorField
 from django.db import models
-from django.db.models.functions import Left, Lower
+from django.db.models.functions import Left, Lower, Now
 
 
 class SearchDocument(models.Model):
@@ -59,6 +59,7 @@ class OutboxEvent(models.Model):
     object_id = models.CharField(max_length=255, db_collation="C")
     revision = models.PositiveBigIntegerField(default=1)
     attempts = models.PositiveIntegerField(default=0)
+    queued_at = models.DateTimeField(db_default=Now())
     available_at = models.DateTimeField()
     last_error = models.CharField(max_length=128, default="")
 
@@ -70,3 +71,4 @@ class OutboxEvent(models.Model):
 
 
 SearchDocument._meta.get_field("searchable_text").register_lookup(TrigramWordSimilar)
+SearchDocument._meta.get_field("searchable_text").register_lookup(TrigramStrictWordSimilar)

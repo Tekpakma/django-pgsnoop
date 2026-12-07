@@ -56,7 +56,7 @@ class TriggerMigrationPlanTests(SimpleTestCase):
         (migration,) = build_migrations(changes, related, loader=loader)
         self.assertEqual(migration.name, "0006_search_triggers")
         self.assertIn(("catalog", "0005_search_triggers"), migration.dependencies)
-        self.assertIn(("pgsnoop", "0001_initial"), migration.dependencies)
+        self.assertTrue(set(loader.graph.leaf_nodes("pgsnoop")).issubset(migration.dependencies))
 
 
 class AddressAndUrlTests(TestCase):

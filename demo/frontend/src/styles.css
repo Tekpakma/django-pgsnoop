@@ -112,6 +112,18 @@ main { max-width: 1180px; margin: 0 auto; padding: 57px 32px 54px; }
   letter-spacing: -.018em;
 }
 .input-row input::placeholder { color: #91a099; }
+.clear-search {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  color: var(--muted);
+  background: transparent;
+}
+.clear-search:hover { color: var(--text); background: #25322b; }
 kbd {
   display: inline-grid;
   place-items: center;
@@ -141,7 +153,27 @@ kbd {
   text-transform: uppercase;
 }
 .results-bar [role="status"] { font-family: var(--mono); font-weight: 400; letter-spacing: 0; text-transform: none; }
+.result-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
+.favourite-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: var(--text);
+  background: var(--inset);
+  font-size: 12px;
+  font-weight: 580;
+  letter-spacing: 0;
+  text-transform: none;
+}
+.favourite-toggle:hover { border-color: #567264; }
+.favourite-toggle[aria-pressed="true"], .result-star { color: var(--accent); }
+.favourite-message { padding: 0 17px 10px; font-size: 12px; color: var(--muted); }
 .results-list { min-height: 200px; max-height: 410px; overflow-y: auto; padding: 0 7px 8px; }
+.results-list [cmdk-group-heading] { padding: 9px 10px 4px; color: var(--muted); font-size: 12px; }
 .list-message { padding: 24px 12px; font-size: 14px; color: var(--muted); }
 .result {
   display: grid;
@@ -154,7 +186,8 @@ kbd {
   min-height: 61px;
   cursor: pointer;
 }
-.result:hover, .result[aria-selected="true"] { background: #23322a; border-color: #3a5548; }
+.result:not([aria-disabled="true"]):hover, .result[aria-selected="true"] { background: #23322a; border-color: #3a5548; }
+.result[aria-disabled="true"] { color: var(--muted); cursor: default; }
 .result-icon {
   display: grid;
   place-items: center;
@@ -167,6 +200,8 @@ kbd {
 .result-copy { display: grid; gap: 3px; min-width: 0; }
 .result-copy > strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; font-weight: 620; }
 .result-copy > span { color: var(--muted); font-size: 11px; }
+.result-trailing { display: inline-flex; align-items: center; gap: 7px; }
+.recent-label { color: var(--muted); font-size: 11px; }
 .tier {
   display: inline-flex;
   max-width: 100%;

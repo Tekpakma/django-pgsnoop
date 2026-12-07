@@ -5,14 +5,26 @@ metadata. References the user may no longer see, or whose objects were deleted, 
 """
 
 from collections.abc import Iterable
+from dataclasses import replace
 
+from asgiref.sync import sync_to_async
 from django.conf import settings
-from django.db import connections
+from django.core.exceptions import ImproperlyConfigured
+from django.db import OperationalError, connections
 from django.db.models import Q
+from psycopg.errors import QueryCanceled
 
-from .authorization import authorized_documents, checked_queryset
+from .authorization import (
+    aresolve_scopes,
+    authorized_documents,
+    checked_queryset,
+    query_cancelled,
+    resolve_scopes,
+)
+from .engine import Messages, _perform, client_side_binding
 from .models import SearchDocument
-from .types import SearchContext, SearchResult
+from .statements import values_statement
+from .types import LookupTimeout, SearchContext, SearchResult
 
 MAX_REFERENCES = 200
 
@@ -22,7 +34,9 @@ def _references(registry, references):
     labels = {model._meta.label_lower: model for model in registry.indexes}
     wanted: dict = {}
     order = []
-    for model, object_id in references:
+    for number, (model, object_id) in enumerate(references, 1):
+        if number > MAX_REFERENCES:
+            raise ValueError(f"Look up at most {MAX_REFERENCES} references at once.")
         model = labels.get(model.lower()) if isinstance(model, str) else model
         if model not in registry.indexes:
             continue
@@ -30,8 +44,6 @@ def _references(registry, references):
         if key not in order:
             order.append(key)
             wanted.setdefault(model, []).append(str(object_id))
-    if len(order) > MAX_REFERENCES:
-        raise ValueError(f"Look up at most {MAX_REFERENCES} references at once.")
     return wanted, order
 
 
@@ -89,6 +101,32 @@ def _results(registry, rows, order):
     return results
 
 
+def _read(rows, using):
+    statement = values_statement(rows)
+    if statement is None:
+        return []
+    timeout_ms = getattr(settings, "PGSNOOP_LOOKUP_TIMEOUT_MS", 100)
+    if type(timeout_ms) is not int or not 1 <= timeout_ms <= 2**31 - 1:
+        raise ImproperlyConfigured(
+            "PGSNOOP_LOOKUP_TIMEOUT_MS must be a positive PostgreSQL timeout."
+        )
+    connection = connections[using]
+    combined = (
+        not connection.in_atomic_block
+        and connection.get_autocommit()
+        and client_side_binding(connection.settings_dict)
+    )
+    # Reuse the search runner's capped timeout and savepoint isolation for a single read.
+    hits = _perform(
+        replace(statement, optional_timeout_ms=timeout_ms),
+        connection,
+        Messages() if combined else None,
+    )
+    if hits is None:
+        raise LookupTimeout("Search reference lookup timed out.")
+    return hits
+
+
 def lookup(
     registry, references: Iterable, context: SearchContext, using=None
 ) -> list[SearchResult]:
@@ -97,12 +135,14 @@ def lookup(
         return []
     using = _alias(using)
     sources = _sources(wanted, using)
-    policies = {
-        model: registry.indexes[model].scope_queryset(source, context)
-        for model, source in sources.items()
-    }
+    try:
+        policies = resolve_scopes(registry, sources, context, using)
+    except (OperationalError, QueryCanceled) as error:
+        if not query_cancelled(error):
+            raise
+        raise LookupTimeout("Search reference lookup policy timed out.") from error
     rows = _rows(registry, wanted, policies, using)
-    return [] if rows is None else _results(registry, list(rows), order)
+    return [] if rows is None else _results(registry, _read(rows, using), order)
 
 
 async def alookup(
@@ -113,9 +153,13 @@ async def alookup(
         return []
     using = _alias(using)
     sources = _sources(wanted, using)
-    policies = {
-        model: await registry.indexes[model].ascope_queryset(source, context)
-        for model, source in sources.items()
-    }
+    try:
+        policies = await aresolve_scopes(registry, sources, context, using, thread_bound=True)
+    except (OperationalError, QueryCanceled) as error:
+        if not query_cancelled(error):
+            raise
+        raise LookupTimeout("Search reference lookup policy timed out.") from error
     rows = _rows(registry, wanted, policies, using)
-    return [] if rows is None else _results(registry, [row async for row in rows], order)
+    return (
+        [] if rows is None else _results(registry, await sync_to_async(_read)(rows, using), order)
+    )

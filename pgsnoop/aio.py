@@ -12,9 +12,10 @@ from itertools import islice
 import psycopg
 from asgiref.sync import sync_to_async
 from django.conf import settings
-from django.db import connections
+from django.db import OperationalError, connections
 from psycopg import sql
 
+from .authorization import aresolve_scopes, query_cancelled
 from .engine import (
     Configure,
     Messages,
@@ -23,6 +24,7 @@ from .engine import (
     _inputs,
     _provider_results,
     client_side_binding,
+    configure_optional_timeout,
     configure_sql,
     deferred_providers,
     prepare,
@@ -30,6 +32,7 @@ from .engine import (
     run_plan,
 )
 from .statements import Statement
+from .types import SearchResponse
 
 _pools: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict]" = weakref.WeakKeyDictionary()
 
@@ -111,16 +114,27 @@ async def _provider_hits(operation: ProviderCall):
     return list(islice(await hits, limit))
 
 
+async def _query(statement, connection, messages):
+    sql_text, params = messages.sql(statement) if messages else (statement.sql, statement.params)
+    async with connection.cursor() as cursor:
+        await cursor.execute(sql_text, params)
+        while cursor.nextset():
+            pass
+        return statement.decode(await cursor.fetchall())
+
+
 async def _perform(operation, connection, messages):
     if isinstance(operation, Statement):
-        sql_text, params = (
-            messages.sql(operation) if messages else (operation.sql, operation.params)
-        )
-        async with connection.cursor() as cursor:
-            await cursor.execute(sql_text, params)
-            while cursor.nextset():
-                pass
-            return operation.decode(await cursor.fetchall())
+        if operation.optional_timeout_ms is None:
+            return await _query(operation, connection, messages)
+        try:
+            if messages:
+                return await _query(operation, connection, messages)
+            async with connection.transaction(force_rollback=True):
+                await _perform(configure_optional_timeout(operation), connection, None)
+                return await _query(operation, connection, None)
+        except psycopg.errors.QueryCanceled:
+            return None
     if isinstance(operation, Configure):
         if messages:
             messages.configure(operation)
@@ -153,21 +167,39 @@ async def _run(plan, connection, combined):
             async with connection.transaction():
                 await _drive(plan, connection)
     except psycopg.errors.QueryCanceled:
-        pass
+        plan.complete = False
 
 
-async def aexecute(registry, query, context, *, models, filters, hydrate=False, **arguments):
-    limit, options, using = arguments["limit"], arguments["options"], arguments["using"]
+async def aexecute(
+    registry,
+    query,
+    context,
+    *,
+    models=None,
+    filters=None,
+    limit=20,
+    using=None,
+    options=None,
+    strategies=None,
+    include_providers=None,
+    hydrate=False,
+    embedding=None,
+):
     prepared = prepare(registry, query, limit, options, using, models)
     if prepared is None:
-        return []
+        return SearchResponse([])
     query, options, using, sources = prepared
+    thread_bound = getattr(settings, "PGSNOOP_ASYNC_MODE", "native") == "thread"
 
     async def build():
-        policies = {
-            model: await registry.indexes[model].ascope_queryset(source, context)
-            for model, source in sources.items()
-        }
+        try:
+            policies = await aresolve_scopes(
+                registry, sources, context, using, thread_bound=thread_bound
+            )
+        except (OperationalError, psycopg.errors.QueryCanceled) as error:
+            if not query_cancelled(error):
+                raise
+            return None
         return SearchPlan(
             registry,
             query,
@@ -178,20 +210,22 @@ async def aexecute(registry, query, context, *, models, filters, hydrate=False, 
             models=models,
             filters=filters,
             limit=limit,
-            strategies=arguments["strategies"],
-            include_providers=arguments["include_providers"],
+            strategies=strategies,
+            include_providers=include_providers,
             hydrate=hydrate,
-            embedding=arguments["embedding"],
+            embedding=embedding,
             nested=False,
         )
 
     plan = await build()
+    if plan is None:
+        return SearchResponse([], complete=False)
     if plan.empty:
-        return []
+        return plan.response()
     if not plan.uses_database:
         await _drive(plan, None)
-        return plan.results
-    if getattr(settings, "PGSNOOP_ASYNC_MODE", "native") == "thread":
+        return plan.response()
+    if thread_bound:
         # Django's connection in its worker thread, which sees the caller's open transaction.
         return await sync_to_async(run_plan)(plan)
     pool = await _pool(using)
@@ -202,7 +236,7 @@ async def aexecute(registry, query, context, *, models, filters, hydrate=False, 
         try:
             async with pool.connection() as connection:
                 await _run(plan, connection, combined)
-            return plan.results
+            return plan.response()
         except psycopg.OperationalError:
             # Pooled connections are handed out without a health check round trip. When
             # the server or a pooler closed one, drop every dead idle connection and retry.
@@ -211,6 +245,8 @@ async def aexecute(registry, query, context, *, models, filters, hydrate=False, 
             retried = True
             await pool.check()
         plan = await build()
+        if plan is None:
+            return SearchResponse([], complete=False)
 
 
 async def aexecute_deferred(registry, query, context, limit):

@@ -3,6 +3,7 @@
 stages:
   - test
   - build
+  - integration
   - publish
 
 workflow:
@@ -29,8 +30,8 @@ lint:
   extends: .uv
   stage: test
   script:
-    - uvx ruff check pgsnoop tests
-    - uvx ruff format --check pgsnoop tests
+    - uvx ruff check pgsnoop tests demo
+    - uvx ruff format --check pgsnoop tests demo
 
 # The integration tests need a real PostgreSQL; each row covers a supported combination.
 test:
@@ -59,6 +60,38 @@ test:
     - uv run --no-sync python -m django test tests --settings=tests.settings
     - uv run --no-sync python -m django pgsnoop_makemigrations --check --settings=tests.settings
 
+demo_browser:
+  stage: test
+  image: mcr.microsoft.com/playwright:v1.64.1-noble
+  services:
+    - name: postgres:18
+      alias: postgres
+  variables:
+    POSTGRES_USER: postgres
+    POSTGRES_PASSWORD: pgsnoop
+    POSTGRES_DB: pgsnoop
+    PGHOST: postgres
+    PGUSER: postgres
+    PGPASSWORD: pgsnoop
+    PGDATABASE: pgsnoop
+    PGSNOOP_DEMO_ROWS: "0"
+  script:
+    - curl -fsSL "https://astral.sh/uv/$UV_VERSION/install.sh" -o /tmp/install-uv.sh
+    - UV_UNMANAGED_INSTALL="$CI_PROJECT_DIR/.bin" sh /tmp/install-uv.sh
+    - export PATH="$CI_PROJECT_DIR/.bin:$PATH"
+    - uv venv --python 3.13
+    - uv pip install ".[test]" "django~=5.2.0"
+    - npm --prefix demo/frontend ci --no-fund --no-audit
+    - npm --prefix demo/frontend run build
+    - .venv/bin/python -m django test demo --settings=demo.settings --noinput
+    - .venv/bin/python -m django migrate --settings=demo.settings --noinput
+    - .venv/bin/python -m django seed_demo --settings=demo.settings
+    - npm --prefix demo/frontend run test:e2e
+  artifacts:
+    when: on_failure
+    paths:
+      - demo/frontend/test-results/
+
 build:
   extends: .uv
   stage: build
@@ -70,12 +103,86 @@ build:
       - dist/
     expire_in: 1 week
 
+wagtail_consumer:
+  extends: .uv
+  stage: integration
+  image: ghcr.io/astral-sh/uv:$UV_VERSION-python3.14-trixie-slim
+  needs:
+    - job: build
+      artifacts: true
+  services:
+    - name: postgres:18
+      alias: postgres
+  variables: &benchmark_postgres
+    POSTGRES_USER: postgres
+    POSTGRES_PASSWORD: pgsnoop
+    POSTGRES_DB: pgsnoop
+    PGHOST: postgres
+    PGUSER: postgres
+    PGPASSWORD: pgsnoop
+    PGDATABASE: pgsnoop
+  script:
+    - bash tests/downstream/run_wagtail.sh dist/django_pgsnoop-*.whl
+
+.search_benchmark:
+  resource_group: search-benchmarks
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" || $PGSNOOP_RUN_RELEASE_BENCHMARKS == "1"'
+
+wagtail_load:
+  extends: [wagtail_consumer, .search_benchmark]
+  services:
+    - name: postgres:18
+      alias: postgres
+      command: ["postgres", "-c", "shared_preload_libraries=pg_stat_statements"]
+  variables:
+    PGSNOOP_WAGTAIL_BENCHMARK_ROWS: "150000"
+    PGSNOOP_WAGTAIL_BENCHMARK_REPORT: wagtail-load.json
+    PGSNOOP_WAGTAIL_DATABASE_WORK: "1"
+    PGSNOOP_WAGTAIL_ENFORCE_OBJECTIVES: "1"
+  artifacts:
+    when: always
+    paths: [wagtail-load.json]
+    expire_in: 30 days
+
+relevance_load:
+  extends: [.uv, .search_benchmark]
+  stage: integration
+  services:
+    - name: postgres:18
+      alias: postgres
+  variables: *benchmark_postgres
+  script:
+    - uv venv
+    - uv pip install ".[test]" "django~=5.2.0"
+    - .venv/bin/python -m django migrate --settings=tests.settings --noinput
+    - .venv/bin/python -m tests.relevance --cmdk --configuration simple --rows 150000 --clients 1 8 --repeats 5 --output cmdk-relevance.json
+  artifacts:
+    when: always
+    paths: [cmdk-relevance.json]
+    expire_in: 30 days
+
+cmdk_load:
+  extends: [demo_browser, .search_benchmark]
+  stage: integration
+  variables:
+    PGSNOOP_DEMO_ROWS: "150000"
+    PGSNOOP_BROWSER_BENCHMARK_REPORT: "$CI_PROJECT_DIR/cmdk-browser.json"
+  artifacts:
+    when: always
+    paths: [cmdk-browser.json, demo/frontend/test-results/]
+    expire_in: 30 days
+
 publish:
   extends: .uv
   stage: publish
   needs:
     - job: build
       artifacts: true
+    - job: wagtail_consumer
+      artifacts: false
+    - job: demo_browser
+      artifacts: false
   script:
     - VERSION=$(python3 -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")
     - |
@@ -93,7 +200,6 @@ publish:
   rules:
     # Normal path: the pipeline of a version tag.
     - if: $CI_COMMIT_TAG
-      when: always
     # Fallback when the tag pipeline did not run.
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       when: manual

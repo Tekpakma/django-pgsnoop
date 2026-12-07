@@ -11,14 +11,20 @@ from time import perf_counter
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "tests.settings")
 
 
-def workload(rows):
-    from django.db import connection
-
+def require_empty_catalog():
     from pgsnoop.models import SearchDocument
-    from tests.catalog.models import Contract, Customer, Permission
+    from tests.catalog.models import Contract, Customer
 
     if Customer.objects.exists() or Contract.objects.exists() or SearchDocument.objects.exists():
         raise SystemExit("Use an empty, migrated benchmark database. Existing data was preserved.")
+
+
+def workload(rows):
+    from django.db import connection
+
+    from tests.catalog.models import Customer, Permission
+
+    require_empty_catalog()
     with connection.cursor() as cursor:
         for start in range(1, rows // 2 + 1, 5000):
             end = min(start + 4999, rows // 2)
@@ -36,7 +42,8 @@ def workload(rows):
             cursor.execute(
                 """
                 INSERT INTO catalog_contract (id, owner, title, number)
-                SELECT gen_random_uuid(), n %% 32, 'Contract ' || n || ' intermodal freight',
+                SELECT md5('pgsnoop-benchmark-contract-' || n::text)::uuid,
+                    n %% 32, 'Contract ' || n || ' intermodal freight',
                     'CO-' || lpad(n::text, 7, '0')
                 FROM generate_series(%s, %s) AS n
             """,
@@ -63,9 +70,76 @@ def workload(rows):
         )
 
 
-def benchmark(repeats, plan_dir):
+def explain_search(run):
     from django.db import connection
 
+    stages = []
+
+    def capture(execute, sql, params, many, context):
+        if 'FROM "pgsnoop_searchdocument"' in sql:
+            stages.append((sql, params))
+        return execute(sql, params, many, context)
+
+    with connection.execute_wrapper(capture):
+        run()
+    plans = []
+    with connection.cursor() as cursor:
+        for sql, params in stages:
+            if sql.startswith("SELECT set_config("):
+                settings_sql, _, query_sql = sql.partition("; ")
+                prefix = settings_sql + "; "
+            else:
+                prefix, query_sql = "", sql
+            cursor.execute(f"{prefix}EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {query_sql}", params)
+            while cursor.nextset():
+                pass
+            plan = cursor.fetchone()[0]
+            plans.extend(json.loads(plan) if isinstance(plan, str) else plan)
+    return plans
+
+
+def enable_database_work():
+    from django.db import connection
+
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT current_setting('pg_stat_statements.track', true)")
+        if cursor.fetchone()[0] in (None, "none"):
+            raise RuntimeError("Enable pg_stat_statements on the disposable benchmark server.")
+        cursor.execute("CREATE EXTENSION IF NOT EXISTS pg_stat_statements")
+
+
+def database_work_snapshot():
+    from django.db import connection
+
+    with connection.cursor() as cursor:
+        cursor.execute("""
+            SELECT coalesce(sum(calls), 0)::bigint AS statement_calls,
+                   coalesce(sum(total_exec_time), 0) AS statement_execution_ms,
+                   coalesce(sum(shared_blks_hit), 0)::bigint AS shared_blocks_hit,
+                   coalesce(sum(shared_blks_read), 0)::bigint AS shared_blocks_read,
+                   coalesce(sum(temp_blks_written), 0)::bigint AS temp_blocks_written,
+                   coalesce(sum(wal_bytes), 0)::bigint AS wal_bytes
+            FROM pg_stat_statements
+            WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
+              AND toplevel AND strpos(query, 'FROM pg_stat_statements') = 0
+        """)
+        return dict(zip((column.name for column in cursor.description), cursor.fetchone()))
+
+
+def database_work_delta(before, after, completed):
+    totals = {name: after[name] - value for name, value in before.items()}
+    if any(value < 0 for value in totals.values()):
+        raise RuntimeError("PostgreSQL statement counters changed during the workload.")
+    return {
+        "totals": totals,
+        "per_completed_search": {
+            name: round(value / completed, 3) if completed else None
+            for name, value in totals.items()
+        },
+    }
+
+
+def benchmark(repeats, plan_dir):
     from pgsnoop import SearchContext, SearchOptions, Tier, search
     from tests.catalog.models import Contract, Customer
 
@@ -112,25 +186,7 @@ def benchmark(repeats, plan_dir):
         return
     plan_dir.mkdir(parents=True, exist_ok=True)
     for name, args in cases.items():
-        stages = []
-
-        def capture(execute, sql, params, many, context):
-            if 'FROM "pgsnoop_searchdocument"' in sql:
-                stages.append((sql, params))
-            return execute(sql, params, many, context)
-
-        with connection.execute_wrapper(capture):
-            perform(*args)
-        plans = []
-        with connection.cursor() as cursor:
-            cursor.execute("SET jit TO off")
-            try:
-                for sql, params in stages:
-                    cursor.execute("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + sql, params)
-                    plan = cursor.fetchone()[0]
-                    plans.extend(json.loads(plan) if isinstance(plan, str) else plan)
-            finally:
-                cursor.execute("RESET jit")
+        plans = explain_search(lambda: perform(*args))
         (plan_dir / f"{name}.json").write_text(json.dumps(plans, indent=2) + "\n")
 
 

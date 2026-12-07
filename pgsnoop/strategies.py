@@ -30,9 +30,19 @@ def normalized(text: str):
     return Collate(Lower(Value(text)), "C")
 
 
+class _PrefixSearchQuery(SearchQuery):
+    # PostgreSQL quotes the plain query's lexemes before we mark the final one as a prefix.
+    template = "(NULLIF(%(function)s(%(expressions)s)::text, '') || ':*')::tsquery"
+
+
 @dataclass(frozen=True, slots=True)
 class IdentifierMatch:
     prefix: bool = False
+    stop_on_unique: bool = False
+
+    def __post_init__(self):
+        if self.prefix and self.stop_on_unique:
+            raise ValueError("Only exact identifier matching can stop on a unique result.")
 
     @property
     def tier(self) -> int:
@@ -82,8 +92,30 @@ class FullTextMatch:
 
 
 @dataclass(frozen=True, slots=True)
+class FullTextPrefixMatch:
+    """Expand the final word for search-as-you-type on the existing search vector."""
+
+    min_length: int = 2
+    tier: ClassVar[int] = Tier.FULL_TEXT_PREFIX
+
+    def __post_init__(self):
+        if type(self.min_length) is not int or self.min_length < 2:
+            raise ValueError("Full-text prefixes require a minimum length of at least two.")
+
+    def match(self, query, documents, *, limit):
+        parts = query.text.rsplit(maxsplit=1)
+        last_word = parts[-1] if parts else ""
+        if len(last_word) < self.min_length or not last_word.isalpha():
+            return None
+        tsquery = _PrefixSearchQuery(query.text, config="pg_catalog.simple", search_type="plain")
+        return Match(Q(vector=tsquery), Value(0.0))
+
+
+@dataclass(frozen=True, slots=True)
 class FuzzyMatch:
     min_length: int = 4
+    whole_word_fallback: bool = True
+    fallback_only: bool = False
     tier: ClassVar[int] = Tier.FUZZY
 
     def __post_init__(self):
@@ -97,6 +129,15 @@ class FuzzyMatch:
             Q(searchable_text__trigram_word_similar=query.text),
             TrigramWordSimilarity(query.text, "searchable_text"),
         )
+
+    def _whole_word_match(self, query):
+        # A long name with an internal substitution can miss the normal word threshold.
+        if self.whole_word_fallback and len(query.text) >= 7 and query.text.isalpha():
+            return Match(
+                Q(searchable_text__trigram_strict_word_similar=query.text),
+                TrigramWordSimilarity(query.text, "searchable_text"),
+            )
+        return None
 
 
 DEFAULT_STRATEGIES = (

@@ -2,6 +2,8 @@
 
 Unified search for Django models, pages, and actions using PostgreSQL. Search applies live Django queryset permissions before ranking and limiting results. Index updates run in the source transaction or are captured in a PostgreSQL outbox for Python processing.
 
+[Technical README](TECHNICAL.md) covers the request flow, indexing, security boundaries, and performance verification.
+
 ## Try the command palette
 
 Run the local React demo from this checkout. It requires Node.js 20.19+ or 22.12+, `uv`, and PostgreSQL 14+ server tools on your PATH.
@@ -12,11 +14,27 @@ Run the local React demo from this checkout. It requires Node.js 20.19+ or 22.12
 
 Open `http://127.0.0.1:8765/` and press Cmd+K or Ctrl+K to focus search. Try `intermodal freight` for a broad search, `CP-1234` for identifier ranking, `nordwnd` with fuzzy matching on and off, and `quarterly` as Operations and Finance. The palette uses the server’s result order and lets you inspect each hit’s match tier and score. [cmdk filtering options](https://github.com/dip/cmdk#command-cmdk-root)
 
+The palette sends one search after 125 ms of typing inactivity. Pasting a query, selecting an example, or changing the search scope bypasses that delay. Each palette allows one search request in flight and keeps only the newest queued edit. Django checks access for each search and stops when the higher-ranked matches fill the list.
+
+While a query is pending, the palette can match the public Search help entry in memory. Titles from private records and restricted pages appear after the current server response. Changing persona or source clears the in-memory results immediately.
+
+Try `os` or `vanc` to find records containing Oslo or Vancouver. The palette uses `FullTextPrefixMatch` after ordinary full-text matches, so a partially typed city can match inside a title or description.
+
 The launcher builds the frontend, migrates and seeds a temporary PostgreSQL database, and starts Django on loopback. By default it generates 150,000 records across customers, contracts, and articles in addition to the curated examples. The generated data includes separate ownership, shared access, and common search terms that repeat across records. Press Ctrl+C to stop the server and discard its sample data. Set `PGSNOOP_DEMO_PORT` to choose another web port. The user selector is for synthetic demo data. Set `PGSNOOP_DEMO_ROWS` to change the generated corpus size.
 
 ```sh
 PGSNOOP_DEMO_ROWS=300000 ./demo/run.sh
 ```
+
+### Favourites
+
+Highlight a record or page and choose **Favourite**. Clear the query to see saved items. The demo stores up to 50 references per persona in the current browser. Django resolves saved records through `search.lookup()` and checks page access each time the list loads, so the palette shows current titles and omits inaccessible items. Favourites appear in the empty-query view and regular matches keep their server ranking.
+
+### Recently opened
+
+Open or inspect a result to add it to **Recently opened**. The browser saves up to 128 references per persona and shows up to ten recents before you type. One authorized lookup loads favourites and recents each time the empty search view opens or is refreshed. During typing, the palette waits for the server before displaying private titles. When PostgreSQL responds, the palette shows its ordered results and labels recent items.
+
+Opening a shortcut cancels any queued catalog search. Django rechecks access by reference before the palette shows record details or navigates to a page. An item that is no longer available is removed from the current suggestions.
 
 ### Navigation and Ask AI
 
@@ -88,19 +106,33 @@ payload = {"results": [result.as_dict() for result in results]}
 
 `models` limits the search to the selected registrations. `filters` intersects model querysets with the existing access policy. With `hydrate=True`, search fetches instances in one query per represented model and applies the policy and filter again. `as_dict()` serializes the public result fields without walking the instance.
 
+Use `search.search_response(...)` or `await search.asearch_response(...)` with the same arguments when the UI needs completion information. The `SearchResponse` exposes `.results` and `.complete`. If a deadline interrupted ranking, including supplemental fuzzy matching, `.complete` is false and `.results` contains the results available so far. A timeout during permission-query setup also returns an incomplete response. A completed search with an empty result list found no matches in the requested scope.
+
 `search.lookup(references=[("customers.customer", 42), (Contract, contract_id)], context=...)` and `await search.alookup(...)` return indexed objects by reference, in the given order, with their current title and metadata, for example to show a user's saved favourites. They apply the same access policies and leave out references the user may no longer see or whose objects were deleted. Up to 200 references per call.
+
+Reference lookups use a PostgreSQL statement timeout of 100 ms by default. Set `PGSNOOP_LOOKUP_TIMEOUT_MS` in Django settings to override it. The library respects a stricter pre-existing statement timeout and raises `LookupTimeout` if PostgreSQL cancels the lookup or a query in its policy setup.
 
 ## Authorization and ranking
 
 `scope_queryset()` defaults to an empty queryset. Return a lazy queryset for the registered model on the supplied alias. Search compiles it into an SQL existence or membership predicate. Access changes take effect on subsequent searches without rewriting documents. Search uses the current statement snapshot on the primary and can see the caller’s writes when it uses the same connection. Separate connections see committed writes.
 
+Policies and filters with window calculations, grouping, slices, `DISTINCT ON`, or set operations are evaluated before search selects their primary keys. Keep the model's primary key in the projection for these querysets. Every arm of a combined queryset must use the same model and select its primary key in the same position. An unsupported projection raises `ImproperlyConfigured` before results can be returned.
+
 Every projected title, description, keyword, and metadata value must be visible to anyone allowed to see the source object. When a related field has its own visibility rules, enforce those rules in the root policy or leave that field out of the index. Keep `SearchDocument`, `SearchKeyword`, and `OutboxEvent` on the operator side of your application. Build search suggestions through the same authorized search API.
 
 The default tiers are exact identifier, identifier prefix, exact title, title prefix, full text, and trigram word similarity. A tier sorts by descending score, descending model `priority`, then ascending model label and object ID. Search deduplicates results and skips lower tiers when the authorized results fill the limit. For short identifier prefixes, a bounded keyword probe lets search stop early when authorized matches at the maximum boost fill the page.
 
-Identifiers keep their individual boosts. Full-text field boosts from 1 to 10 map to PostgreSQL weights D (1–2), C (3–4), B (5–7), and A (8–10). The full-text strategy uses PostgreSQL’s `simple` configuration and lets you supply a different set of rank weights in D-to-A order. Trigram matching skips queries with fewer than four alphanumeric characters by default and uses the connection’s `pg_trgm.word_similarity_threshold`.
+Identifiers keep their individual boosts. Full-text field boosts from 1 to 10 map to PostgreSQL weights D (1–2), C (3–4), B (5–7), and A (8–10). The full-text strategy uses PostgreSQL’s `simple` configuration and lets you supply a different set of rank weights in D-to-A order. Trigram matching skips queries with fewer than four alphanumeric characters by default and uses the connection’s `pg_trgm.word_similarity_threshold`. If search finds no authorized model hit, single alphabetic words of at least seven letters can fall back to PostgreSQL's whole-word similarity threshold. Set `FuzzyMatch(whole_word_fallback=False)` to disable this fallback. [PostgreSQL trigram thresholds](https://www.postgresql.org/docs/15/pgtrgm.html#PGTRGM-GUC)
+
+When an earlier tier finds an authorized model result, the built-in fuzzy stage gets up to 20 ms to find additional results. If it times out, search keeps completed tiers and can continue to later strategies or hydration within the remaining budget. When fuzzy matching is the first source of model results, it uses the usual search budget. Set `fuzzy_supplement_timeout_ms` in `SearchOptions` or `PGSNOOP_OPTIONS` to tune the cap. Use `None` to give supplemental fuzzy matching the usual budget as well.
 
 `pgsnoop.strategies` exposes the built-in strategies and `DEFAULT_STRATEGIES`. Pass a sequence through `strategies=` to change the set. Custom strategies implement `SearchStrategy.match()` and return a `Match` with a Django predicate and numeric score expression. The engine intersects that predicate with the authorized documents.
+
+For a command palette, use `IdentifierMatch(stop_on_unique=True)` in place of the exact identifier strategy when the application recognizes a complete identifier. If the exact tier yields one authorized model hit and would otherwise continue, search returns it without running lower tiers. Zero or multiple authorized exact hits continue through the remaining strategies. Use `IdentifierMatch(prefix=True)` for a declared identifier prefix. `FuzzyMatch(fallback_only=True)` spends time on typo recovery only when earlier tiers found no authorized model hit.
+
+For typeahead, add `FullTextPrefixMatch()` to `DEFAULT_STRATEGIES` in `strategies=`. It matches the final alphabetic word as a prefix once it has at least two letters. Earlier words are matched as whole terms. It uses the existing search vector and ranks after weighted whole-word full-text matches and before fuzzy matches. A bounded scan in result order can settle dense prefixes. Sparse prefixes use candidate retrieval through the search vector and keep the same model priority and object ID tie order. When search already returns a final-word completion shorter than the minimum fuzzy length, it skips the supplemental fuzzy pass.
+
+For multi-model, multiword searches with a final word of at least five characters and no earlier model hits, the built-in text and fuzzy tiers can start with the live authorization querysets. If they yield at most 128 source rows, PostgreSQL scores the corresponding documents by key. Larger scopes use the indexed text query, as do set-sensitive, distinct, and locking policies. The authorization check and ranking run in the same statement and share the search budget.
 
 ## Index synchronization
 
@@ -239,6 +271,49 @@ PGDATABASE=pgsnoop PGUSER=postgres python -m django test tests --settings=tests.
 
 For the vector integration test, install the `vector` extra and make pgvector available to the test server, then set `PGSNOOP_TEST_VECTOR=1`. The suite covers live permission revocation, unauthorized fuzzy and metadata results, ranking, query counts, bulk and raw SQL mutations, transaction rollbacks, concurrent writes, outbox recovery, and index maintenance.
 
+### Test the command palette
+
+The GitLab `demo_browser` job runs the Django demo tests and Playwright against PostgreSQL. To run both locally, use a disposable PostgreSQL database and a `.venv` with `.[test]` installed. The browser test revokes and restores a permission on the seeded data.
+
+```sh
+export PGDATABASE=pgsnoop_browser PGSNOOP_DEMO_ROWS=0
+createdb "$PGDATABASE"
+.venv/bin/python -m django test demo --settings=demo.settings --noinput
+.venv/bin/python -m django migrate --settings=demo.settings --noinput
+.venv/bin/python -m django seed_demo --settings=demo.settings
+npm --prefix demo/frontend ci
+npm --prefix demo/frontend run build
+npm --prefix demo/frontend exec -- playwright install chromium
+npm --prefix demo/frontend run test:e2e
+```
+
+### Test the wheel in Wagtail
+
+The downstream test installs the built wheel in a separate environment with the public wagtail.org project at a fixed commit. It uses Wagtail's public page policy to test inherited restrictions, publishing, bulk and raw SQL writes, related changes, and rollback. It also checks trigger migration generation and backfills a page that existed before the triggers were installed. [wagtail.org source](https://github.com/wagtail/wagtail.org)
+
+Run it with a current `uv` and a disposable PostgreSQL server. The role needs permission to create a test database and install `pg_trgm`.
+
+```sh
+PGHOST=127.0.0.1 PGUSER=postgres bash tests/downstream/run_wagtail.sh
+```
+
+Pass a wheel path as the first argument to test an existing build. The GitLab publish job requires the downstream check to pass against the same wheel it will publish.
+
+#### Simulate a larger Wagtail site
+
+Run the same wheel against a generated page tree with published pages, drafts, and inherited privacy restrictions. The benchmark verifies results against Wagtail's public queryset, grades a labeled query set, and records p95, p99, and timeout counts with one client, eight clients, and eight clients during editorial publishing. The JSON report includes PostgreSQL execution plans for representative searches. The runner creates and removes a separate test database for this workload.
+
+```sh
+PGHOST=127.0.0.1 PGUSER=postgres \
+  PGSNOOP_WAGTAIL_BENCHMARK_ROWS=150000 \
+  PGSNOOP_WAGTAIL_BENCHMARK_REPORT=/tmp/wagtail-search-load.json \
+  bash tests/downstream/run_wagtail.sh
+```
+
+The generated corpus exercises real Wagtail models and its public policy. Latency measures the synchronous search API, including construction of the policy queryset. It excludes HTTP and browser time. [Wagtail page queryset reference](https://docs.wagtail.org/en/stable/reference/pages/queryset_reference.html#public)
+
+### Benchmark
+
 For performance testing, create an empty disposable database.
 
 ```sh
@@ -254,3 +329,35 @@ The benchmark uses two models, 32 owners, and explicit access grants. It measure
 On PostgreSQL 15.2 and Django 5.2.19, a warm local run over 120,003 documents measured 3.8–15.7 ms p95 for selective queries and misses, and 40.8 ms for broad full-text search. The plans used the keyword and title B-trees and the full-text and trigram GIN indexes. The broad term matched about 54,000 documents before authorization and ranking. These figures come from one client and one permission scope with JIT disabled. Measure with your data, policies, and traffic before setting a production latency target.
 
 A separate 20,000-embedding run used HNSW for the authorized semantic shortlist.
+
+### English relevance and concurrent load
+
+The relevance benchmark grades 55 English queries against a small curated catalog, then runs the same queries and three broad search cases concurrently against the synthetic load dataset. Each run checks exact-ID ranking and verifies every returned document against the user's live policy. Positive cases contribute nDCG@10, MRR@10 and Recall@10. Negative cases are checked for unexpected results.
+
+Use a fresh, disposable PostgreSQL database for each mode. The `english` run changes both the vector projection and the full-text query configuration inside the benchmark environment.
+
+```sh
+for configuration in simple english; do
+    export PGDATABASE="pgsnoop_relevance_${configuration}"
+    createdb "$PGDATABASE"
+    python -m django migrate --settings=tests.settings
+    python -m tests.relevance --configuration "$configuration" \
+        --rows 120000 --clients 1 8 --repeats 5 --output "/tmp/pgsnoop-${configuration}.json"
+done
+```
+
+The JSON report includes judgments, p50, p95 and p99 latency by query category, SQL cancellations, and searches whose returned IDs differ from the relaxed-budget reference. It also includes execution plans for the broad queries and any queries that experienced a SQL cancellation. The timed workload uses persistent connections, a 100 ms query budget, and read-only traffic. Pass `--fuzzy-supplement-timeout-ms 0` to compare with the usual budget for supplemental fuzzy matching.
+
+### Release benchmarks
+
+GitLab runs `wagtail_load`, `relevance_load`, and `cmdk_load` on scheduled pipelines. To run them on demand, set `PGSNOOP_RUN_RELEASE_BENCHMARKS=1` when starting a pipeline. The jobs keep their JSON reports for 30 days, including when a benchmark misses its targets. Create a GitLab pipeline schedule on the default branch to run the jobs automatically. [GitLab pipeline schedules](https://docs.gitlab.com/ci/pipelines/schedules/)
+
+| Report | What it measures |
+| --- | --- |
+| `wagtail-load.json` | The packaged wheel on 150,000 generated Wagtail pages with one client, eight clients, and eight clients during publishing. Reports p95 and p99, incomplete searches, completed search throughput, and PostgreSQL statement time, buffer activity, and WAL. |
+| `cmdk-relevance.json` | Ranked IDs and top-three success by query category on a 150,000-record catalog. The extra command-palette judgments cover aliases, word prefixes, misspellings, the same title across models, and sparse or denied access. |
+| `cmdk-browser.json` | Chromium time from the final keystroke until fresh catalog results appear, together with the number of HTTP requests and any incomplete searches. |
+
+For a local command-palette relevance report, run `python -m tests.relevance --cmdk --configuration simple --rows 150000 --clients 1 8 --repeats 5 --output cmdk-relevance.json` against a fresh migrated benchmark database. To record browser timings, use the [command palette test setup](#test-the-command-palette) with `PGSNOOP_DEMO_ROWS=150000` during seeding and set `PGSNOOP_BROWSER_BENCHMARK_REPORT` to an absolute output path before running the browser tests.
+
+For the [Wagtail workload](#simulate-a-larger-wagtail-site), set `PGSNOOP_WAGTAIL_DATABASE_WORK=1` on a disposable server that preloads `pg_stat_statements`. Set `PGSNOOP_WAGTAIL_ENFORCE_OBJECTIVES=1` to fail the command when p95 reaches 100 ms, incomplete searches reach 1%, or a PostgreSQL timeout escapes the search API. To measure your deployment's database network latency, point `PGHOST` and `PGPORT` at a disposable server on the same network path as the application. [PostgreSQL statement statistics](https://www.postgresql.org/docs/15/pgstatstatements.html)

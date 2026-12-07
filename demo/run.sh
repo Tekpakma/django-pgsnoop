@@ -63,6 +63,6 @@ django=(uv run --no-project --python "${PGSNOOP_DEMO_PYTHON:-3.13}" --with "${re
 "${django[@]}" check --settings=demo.settings --deploy --tag database --database default
 
 printf '\nSearch playground at http://127.0.0.1:%s/\n\n' "$web_port"
-"${django[@]}" runserver "127.0.0.1:$web_port" --settings=demo.settings --noreload &
+"${django[@]}" runserver "127.0.0.1:$web_port" --settings=demo.settings --noreload --insecure &
 web_pid=$!
 wait "$web_pid"

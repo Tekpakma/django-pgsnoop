@@ -1,3 +1,6 @@
+import json
+
+from django.core.serializers.json import DjangoJSONEncoder
 from django.db.models import Count, Min, Q
 from django.db.models.functions import Now
 
@@ -8,8 +11,13 @@ from pgsnoop.models import OutboxEvent, SearchDocument
 class Command(IndexCommand):
     help = "Report per-model index versions, backlog and retry state for operators."
 
+    def add_arguments(self, parser):
+        super().add_arguments(parser)
+        parser.add_argument("--json", action="store_true", help="Print a JSON report.")
+
     def handle(self, *args, **options):
         using = options["database"]
+        report = {}
         for model, index in self.registrations(options["models"]):
             label = model._meta.label_lower
             versions = dict(
@@ -27,8 +35,21 @@ class Command(IndexCommand):
                     due=Count("pk", filter=Q(available_at__lte=Now())),
                     failed=Count("pk", filter=Q(attempts__gt=0)),
                     next_attempt=Min("available_at"),
+                    oldest_pending_age=Now() - Min("queued_at"),
                 )
             )
-            self.stdout.write(
-                f"{label} expected_version={index.schema_version} versions={versions} {queue}"
+            age = queue.pop("oldest_pending_age")
+            queue["oldest_pending_age_seconds"] = (
+                round(max(0.0, age.total_seconds()), 3) if age is not None else None
             )
+            report[label] = {
+                "expected_version": index.schema_version,
+                "versions": versions,
+                **queue,
+            }
+            if not options["json"]:
+                self.stdout.write(
+                    f"{label} expected_version={index.schema_version} versions={versions} {queue}"
+                )
+        if options["json"]:
+            self.stdout.write(json.dumps(report, cls=DjangoJSONEncoder, sort_keys=True))

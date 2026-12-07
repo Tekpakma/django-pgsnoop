@@ -2,7 +2,7 @@
 
 import json
 from urllib.error import URLError
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from django.conf import settings
 
@@ -11,6 +11,15 @@ from pgsnoop import SearchResult
 
 class AssistantUnavailable(Exception):
     pass
+
+
+class _NoRedirects(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, new_url):
+        return None
+
+
+_open_workers_ai = build_opener(_NoRedirects()).open
+_MAX_RESPONSE_BYTES = 64 * 1024
 
 
 def answer_question(query: str, hits: list[SearchResult]) -> dict:
@@ -58,8 +67,11 @@ def answer_question(query: str, hits: list[SearchResult]) -> dict:
         method="POST",
     )
     try:
-        with urlopen(request, timeout=15) as response:
-            answer = json.load(response)["choices"][0]["message"]["content"]
+        with _open_workers_ai(request, timeout=15) as response:
+            payload = response.read(_MAX_RESPONSE_BYTES + 1)
+            if len(payload) > _MAX_RESPONSE_BYTES:
+                raise AssistantUnavailable("Workers AI returned an oversized response.")
+            answer = json.loads(payload)["choices"][0]["message"]["content"]
     except (URLError, TimeoutError, ValueError, KeyError, IndexError, TypeError) as error:
         raise AssistantUnavailable("Workers AI could not answer this request.") from error
     if not isinstance(answer, str) or not answer.strip():

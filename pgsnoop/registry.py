@@ -1,16 +1,35 @@
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from typing import TYPE_CHECKING, ClassVar, Generic, Literal, TypeVar
+from typing import TYPE_CHECKING, ClassVar, Generic, Literal, TypedDict, TypeVar, Unpack
 
 from django.db.models import Model, QuerySet
 
 from .fields import StoredField, TextField
-from .types import RenderedDocument, SearchContext, SearchOptions, SearchProvider, SearchResult
+from .types import (
+    RenderedDocument,
+    SearchContext,
+    SearchOptions,
+    SearchProvider,
+    SearchResponse,
+    SearchResult,
+)
 
 if TYPE_CHECKING:
     from .strategies import SearchStrategy
 
 ModelT = TypeVar("ModelT", bound=Model)
 IndexT = TypeVar("IndexT", bound="SearchIndex")
+
+
+class _SearchArguments(TypedDict, total=False):
+    models: Iterable[type[Model]] | None
+    filters: Mapping[type[Model], QuerySet] | None
+    limit: int
+    using: str | None
+    options: SearchOptions | None
+    strategies: Sequence["SearchStrategy"] | None
+    include_providers: bool | None
+    hydrate: bool
+    embedding: Sequence[float] | None
 
 
 class SearchIndex(Generic[ModelT]):
@@ -111,12 +130,9 @@ class SearchRegistry:
         hydrate: bool = False,
         embedding: Sequence[float] | None = None,
     ) -> list[SearchResult]:
-        from .engine import execute
-
-        return execute(
-            self,
-            query,
-            context,
+        return self.search_response(
+            query=query,
+            context=context,
             models=models,
             filters=filters,
             limit=limit,
@@ -126,7 +142,15 @@ class SearchRegistry:
             include_providers=include_providers,
             hydrate=hydrate,
             embedding=embedding,
-        )
+        ).results
+
+    def search_response(
+        self, *, query: str, context: SearchContext, **arguments: Unpack[_SearchArguments]
+    ) -> SearchResponse:
+        """Return ordered hits and whether the search finished within its budget."""
+        from .engine import execute
+
+        return execute(self, query, context, **arguments)
 
     def search_deferred(
         self, *, query: str, context: SearchContext, limit: int = 20
@@ -151,12 +175,9 @@ class SearchRegistry:
         embedding: Sequence[float] | None = None,
     ) -> list[SearchResult]:
         """Search on a native asyncio connection. Requires the `async` extra."""
-        from .aio import aexecute
-
-        return await aexecute(
-            self,
-            query,
-            context,
+        response = await self.asearch_response(
+            query=query,
+            context=context,
             models=models,
             filters=filters,
             limit=limit,
@@ -167,6 +188,15 @@ class SearchRegistry:
             hydrate=hydrate,
             embedding=embedding,
         )
+        return response.results
+
+    async def asearch_response(
+        self, *, query: str, context: SearchContext, **arguments: Unpack[_SearchArguments]
+    ) -> SearchResponse:
+        """Async search with completion status. Requires the `async` extra."""
+        from .aio import aexecute
+
+        return await aexecute(self, query, context, **arguments)
 
     async def asearch_deferred(
         self, *, query: str, context: SearchContext, limit: int = 20
@@ -184,7 +214,9 @@ class SearchRegistry:
         using: str | None = None,
     ) -> list[SearchResult]:
         """Return indexed objects by (model or "app.model" label, object ID), in the given order,
-        with their current title and metadata. Objects the context may not see are left out."""
+        with their current title and metadata. Objects the context may not see are left out.
+        Raises LookupTimeout if PostgreSQL cancels the read.
+        """
         from .lookup import lookup
 
         return lookup(self, references, context, using)

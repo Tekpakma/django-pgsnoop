@@ -10,12 +10,16 @@ from typing import Any
 
 from django.core.exceptions import EmptyResultSet
 
+RESULT_ORDER = ("-_score", "-_priority", "content_type", "object_id")
+
 
 @dataclass(frozen=True, slots=True)
 class Statement:
     sql: str
     params: tuple[Any, ...]
     decode: Callable[[Sequence[Sequence[Any]]], list[Any]]
+    # A capped read can return None on cancellation while the transaction remains usable.
+    optional_timeout_ms: int | None = None
 
 
 def _compile(queryset):

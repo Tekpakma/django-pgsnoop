@@ -13,6 +13,7 @@ class Tier(IntEnum):
     TITLE = 30
     TITLE_PREFIX = 40
     FULL_TEXT = 50
+    FULL_TEXT_PREFIX = 55
     FUZZY = 60
     SEMANTIC = 70
 
@@ -67,6 +68,18 @@ class SearchResult:
 
 
 @dataclass(frozen=True, slots=True)
+class SearchResponse:
+    """Ordered results and whether all work necessary to fill the page completed."""
+
+    results: list[SearchResult]
+    complete: bool = True
+
+
+class LookupTimeout(TimeoutError):
+    """PostgreSQL cancelled a reference lookup before it could return authorized rows."""
+
+
+@dataclass(frozen=True, slots=True)
 class ProviderHit:
     key: str
     title: str
@@ -101,6 +114,7 @@ class SearchOptions:
     timeout_ms: int = 100
     work_mem_kb: int | None = None
     jit: bool | None = None
+    fuzzy_supplement_timeout_ms: int | None = 20
 
     def __post_init__(self):
         if min(self.max_limit, self.max_query_length, self.timeout_ms) < 1:
@@ -109,6 +123,11 @@ class SearchOptions:
             raise ValueError("Search text is limited to 511 characters.")
         if self.work_mem_kb is not None and self.work_mem_kb < 64:
             raise ValueError("PostgreSQL work_mem must be at least 64 kB.")
+        if self.fuzzy_supplement_timeout_ms is not None and (
+            type(self.fuzzy_supplement_timeout_ms) is not int
+            or self.fuzzy_supplement_timeout_ms < 1
+        ):
+            raise ValueError("The supplemental fuzzy timeout must be a positive integer or None.")
 
 
 @dataclass(frozen=True, slots=True)

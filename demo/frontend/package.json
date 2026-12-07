@@ -3,7 +3,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "tsc --noEmit && vite build --base=/static/playground/"
+    "build": "tsc --noEmit && vite build --base=/static/playground/",
+    "test:e2e": "playwright test"
   },
   "dependencies": {
     "@tanstack/react-router": "1.170.46",
@@ -13,6 +14,7 @@
     "react-dom": "^19.3.1"
   },
   "devDependencies": {
+    "@playwright/test": "1.64.1",
     "@types/react": "^19.2.0",
     "@types/react-dom": "^19.2.0",
     "typescript": "~5.9.3",
