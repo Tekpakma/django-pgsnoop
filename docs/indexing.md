@@ -87,7 +87,9 @@ class ArticleSearch(SearchIndex[Article]):
         )
 ```
 
-Source triggers deduplicate events per object and increment their revisions. A pending event hides any existing document until the new projection is published. Workers claim due batches with `FOR UPDATE SKIP LOCKED`, publish and acknowledge the claimed revision atomically, and retry failures with exponential backoff capped at an hour. Each failure is logged with its traceback on the `pgsnoop` logger; the event keeps only the exception type. Reconciliation leaves queued events and their backoff alone. A crash rolls back the claim and any uncommitted changes. Keep rendering local and free of side effects, since a worker holds the claimed rows during the batch and a write to an object whose event is in a running batch waits for that batch.
+Source triggers deduplicate events per object and increment their revisions. A pending event hides any existing document until the new projection is published. A worker leases a batch of due events in one short statement: it notes each event's revision and makes it due again only after 60 seconds, in case the worker dies. It then renders each event without holding a lock on it, and publishes the document and removes the event in a short transaction, but only if the revision is still the one it rendered. A write during the render makes a new revision that is due at once; the worker discards its now outdated render, and the new revision is rendered again with the new data. Writes therefore never wait for a render. The event row is locked only by the final statement of the publishing transaction, and only if no writer holds it at that moment.
+
+Failures are retried with exponential backoff capped at an hour. Each failure is logged with its traceback on the `pgsnoop` logger; the event keeps only the exception type. Reconciliation leaves queued events and their backoff alone. If a worker crashes, its unpublished events become due again when their lease ends. A render that outlasts the lease may run twice, but only the current revision is ever published. Keep rendering local and free of side effects.
 
 ### Related changes
 

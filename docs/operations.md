@@ -49,6 +49,8 @@ python manage.py pgsnoop_rebuild customers.Customer
 
 Without `--listen`, the worker processes up to `--batches` batches and exits, which suits cron. With `--listen`, it keeps running: it drains the queue, then waits for a notification on the `pgsnoop_outbox` channel, which every write to an outbox index sends when its transaction commits. PostgreSQL sends it once per transaction. `--poll-interval` bounds the wait, so retries become due and work is found even without a notification. `--max-seconds` stops either mode after that long, for example to restart a listening worker from cron every few minutes. LISTEN needs a session of its own: behind PgBouncer in transaction mode, point the worker at a direct connection or rely on the poll interval. Several workers can run at once.
 
+PostgreSQL serializes the commit step of transactions that notify. With eight concurrent writers committing single-row inserts on a loopback server, notifications cost about 4% of commit throughput (3,275 against 3,406 commits per second). To skip them, set the PostgreSQL parameter `pgsnoop.notify` to `off` for the database, a role, or the application's connections, for example with `ALTER DATABASE app SET pgsnoop.notify = off` or `"OPTIONS": {"options": "-c pgsnoop.notify=off"}`. Listening workers then find new work after at most `--poll-interval`.
+
 To run the worker from another scheduler, call `pgsnoop.outbox.drain()` outside a transaction. It processes batches until nothing is due or `max_seconds` have passed and returns the totals as a `BatchResult`.
 
 ```python

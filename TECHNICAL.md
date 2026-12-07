@@ -68,17 +68,27 @@ flowchart LR
     E --> G[Pending Python documents omitted from search]
     E --> X[Worker expands related keys to root events in committed data]
     X --> G
-    G --> H[Worker claims due events with SKIP LOCKED]
-    H --> I[Render current source state]
-    I -->|Success| J[Publish projection and acknowledge revision atomically]
-    I -->|Failure| K[Roll back event work and schedule retry]
+    G --> H[Worker leases due events in one statement]
+    H --> I[Render current source state without locks]
+    I -->|Success| J[Publish and acknowledge if the revision is still current]
+    I -->|Failure| K[Schedule retry]
+    J -->|Replaced by a newer write| H
     K --> H
     J --> F
 ```
 
 SQL triggers process changed rows through transition tables, so Django bulk updates and ordinary raw SQL writes follow the same path. For declared forward relations, trigger-mode indexes refresh referencing documents inside the write. Their related-table writes use transaction-level advisory locking under `READ COMMITTED`, which protects projection correctness and serializes concurrent writes to all participating tables. A rollback undoes both source and index changes. Trigger-disabled imports and `TRUNCATE` require maintenance afterwards. [PostgreSQL transaction isolation](https://www.postgresql.org/docs/15/transaction-iso.html)
 
-For Python projections, one pending event per model and object is captured in the source transaction. A worker locks due events, renders current state, and acknowledges the claimed revision in the same transaction that publishes the document. Failed events back off up to an hour. A worker crash rolls back uncommitted changes so another worker can claim that work. Until the event clears, search and by-reference lookup omit the dirty document. Keep renderers local and side-effect-free while locks are held. Every enqueue sends a `pgsnoop_outbox` notification that PostgreSQL delivers at commit, once per transaction, so a listening worker starts within milliseconds instead of a poll interval.
+For Python projections, one pending event per model and object is captured in the source transaction. A worker never holds a lock on an event while rendering, so writes never wait for a render:
+
+- **Lease.** One autocommitted `UPDATE ... WHERE id IN (SELECT ... FOR UPDATE SKIP LOCKED)` moves the due events' `available_at` 60 seconds ahead and returns their IDs and revisions. Other workers skip them; if the worker dies, they become due again when the lease ends.
+- **Render.** The worker reads and renders each object outside any transaction that touches the outbox.
+- **Publish.** A short transaction writes the document and keywords, then, as its last statement, deletes the event if it still has the rendered revision. That statement locks the event row with `SKIP LOCKED`. If the revision changed, or a writer holds the row, the transaction rolls back. A writer's upsert therefore waits at most for this one statement and its commit, and a worker never waits for a writer.
+- **Supersede.** A write during the render bumps the revision and makes the event due at once, so the newer revision is rendered with the newer data, possibly by another worker at the same time. Event IDs are never reused, and only the revision that is still current is published, so an older render cannot overwrite a newer one. If a writer still holds the row when the worker retries once at the end of its batch and that write then rolls back, the event waits for its lease.
+
+Failed events back off up to an hour. Until the event clears, search and by-reference lookup omit the dirty document. Keep renderers local and side-effect-free. Every enqueue sends a `pgsnoop_outbox` notification that PostgreSQL delivers at commit, once per transaction, so a listening worker starts within milliseconds instead of a poll interval. `pgsnoop.notify = off` skips it, see [Operations](docs/operations.md#workers-and-maintenance).
+
+On a loopback PostgreSQL 19 server, a worker rendered a batch of 100 events at 5 ms each. Previously it held row locks on the whole batch, and an update to the last object in the batch waited 1,038–1,075 ms. With leases the same update took 1.6–6.6 ms, and the batch took 1,265–1,384 ms instead of 1,212–1,253 ms because each event commits on its own.
 
 ### Deferred fan-out without locks
 
@@ -104,7 +114,7 @@ The global lock in trigger mode prevents this interleaving: transaction A insert
 
 1. **Each write queues its own event, visible only after it commits.** A root insert, update or delete queues the root. A change to a row on a path, including its foreign key to the next hop, queues the row's key for that path, and so does its deletion. Inserting a related row queues nothing: a root reaches a row only through a foreign key on the path, writing that foreign key queues an event, and foreign key constraints, checked at commit, keep committed rows from referencing missing ones. A key deleted and inserted again in one transaction, which deferred constraints allow, is covered by the delete's event.
 2. **Expansion reads the commit that queued the event.** All parts of the expansion statement share one snapshot. A claimed event is in that snapshot, so the transaction that queued it committed before it, and the joins see that transaction's changes together with every root and hop committed by then.
-3. **Rendering reads at least that much.** The worker commits the root events and claims them in later statements; under READ COMMITTED each statement reads a newer snapshot. A new revision of an event being rendered waits for that worker's row lock and queues the root again, so renders of one root are ordered and the last one reads the newest committed state.
+3. **Rendering reads at least that much.** The expansion commits the root events; the worker leases them in a later statement and renders after that, and under READ COMMITTED each statement reads a newer snapshot. A write during a render bumps the revision, so that render is discarded and the root is rendered again; only the current revision is published, so the last published render reads the newest committed state.
 
 Let T be the last committed transaction that changed root r or a row on r's paths, including a foreign key. After T commits, r's paths and the rows on them no longer change. If T changed r itself, r's event is rendered after T. If T changed a related row x, the expansion of x's event runs after T, finds r through the final paths, and queues r. Either way the last render of r reads the final state. In the interleaving above, B's event is expanded after B commits: if A has committed by then, the expansion finds A's root; if not, A's own root event is rendered after A commits, which is after B. Repointing an intermediate foreign key changes that hop's row and queues its key, and the expansion follows the new path. A root's own foreign key is a root change. A key that changes together with its references queues both old and new keys. Writers can use any isolation level, since only the worker reads across tables.
 

@@ -66,7 +66,7 @@ Outbox indexes lag behind their sources until a worker has run, see [Indexing](i
 
 | Field | Meaning |
 | --- | --- |
-| `due` | Root events due now, including retries whose backoff has passed. |
+| `due` | Root events due now, including retries whose backoff has passed. Events a worker is rendering are leased and not due. |
 | `related` | Related-row changes the worker has not yet expanded to root events. |
 | `oldest_seconds` | Seconds since the oldest of them was queued, or `None` when nothing is waiting. |
 
