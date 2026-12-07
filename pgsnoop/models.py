@@ -2,6 +2,7 @@ from django.contrib.postgres.indexes import GinIndex
 from django.contrib.postgres.lookups import TrigramStrictWordSimilar, TrigramWordSimilar
 from django.contrib.postgres.search import SearchVectorField
 from django.db import models
+from django.db.models import Lookup
 from django.db.models.functions import Left, Lower, Now
 
 
@@ -70,5 +71,27 @@ class OutboxEvent(models.Model):
         indexes = [models.Index(fields=["available_at", "id"], name="pgsnoop_event_due")]
 
 
+class PrefixRange(Lookup):
+    """A prefix as a byte-order range on a key of at most 512 characters.
+
+    LIKE derives its index range from a constant pattern only, so a generic plan of a
+    prepared statement would scan the whole pattern index. Every key that starts with the
+    prefix sorts at or below the prefix followed by 512 copies of the highest code point,
+    and every other key sorts outside the range.
+    """
+
+    lookup_name = "pgsnoop_prefix"
+    prepare_rhs = False
+
+    def as_sql(self, compiler, connection):
+        lhs, lhs_params = self.process_lhs(compiler, connection)
+        rhs, rhs_params = self.process_rhs(compiler, connection)
+        sql = f"({lhs} ~>=~ {rhs} AND {lhs} ~<=~ ({rhs} || repeat(chr(1114111), 512)))"
+        return sql, (*lhs_params, *rhs_params) * 2
+
+
 SearchDocument._meta.get_field("searchable_text").register_lookup(TrigramWordSimilar)
 SearchDocument._meta.get_field("searchable_text").register_lookup(TrigramStrictWordSimilar)
+SearchKeyword._meta.get_field("value").register_lookup(PrefixRange)
+SearchDocument._meta.get_field("title_key").register_lookup(PrefixRange)
+SearchDocument._meta.get_field("title_key").output_field.register_lookup(PrefixRange)

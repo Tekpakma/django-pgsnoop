@@ -308,6 +308,46 @@ class SearchTests(TestCase):
         with self.assertRaises(ValueError):
             find("a", limit=101)
 
+    def test_prefix_ranges_match_exactly_the_keys_with_the_prefix(self):
+        from pgsnoop.models import SearchKeyword
+        from pgsnoop.strategies import normalized
+
+        document = SearchDocument.objects.get(
+            content_type="catalog.customer", object_id=self.customer("Range", "RANGE").pk
+        )
+        top = chr(0x10FFFF)
+        values = [
+            "cp",
+            "cp-0",
+            "cp-00003",
+            "cp-00003" + top,
+            "cp-00003" + top * 3 + "z",
+            "cp-0000" + top,
+            "cp-00004",
+            "cp-0000/",
+            "cp-0000_",
+            "cp-0000%",
+            "cq",
+            "cp-ä" + "x" * 300,
+            "cp-" + top * 509,
+            top * 512,
+            "é" * 512,
+            "a%_7-123",
+            "abx7-123",
+        ]
+        SearchKeyword.objects.bulk_create(
+            SearchKeyword(document=document, value=value, boost=1) for value in values
+        )
+        stored = list(SearchKeyword.objects.values_list("value", flat=True))
+        prefixes = ["c", "cp-", "CP-0000", "cp-00003", "cp-0000" + top, top, top * 2, "é", "a%_"]
+        for prefix in prefixes:
+            with self.subTest(prefix=prefix):
+                matched = SearchKeyword.objects.filter(value__pgsnoop_prefix=normalized(prefix))
+                expected = [value for value in stored if value.startswith(prefix.lower())]
+                self.assertCountEqual(matched.values_list("value", flat=True), expected)
+        title = SearchDocument.objects.filter(title_key__pgsnoop_prefix=normalized("RAN"))
+        self.assertEqual(list(title.values_list("pk", flat=True)), [document.pk])
+
     def test_authorization_applied_before_limit_and_permission_revocation_is_live(self):
         visible = self.customer("Nordwind Airlines", description="public")
         hidden_id = self.customer("Secret customer", "Nordwind", owner=8, description="sensitive")
