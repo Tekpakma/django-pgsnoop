@@ -44,7 +44,7 @@ Select **Ask AI** at the bottom of the same list to see an answer and its search
 
 ## Quick start
 
-Requires Python 3.11+, Django 5.2 to 6.1, PostgreSQL 14+ (15+ with Django 6), and psycopg 3. Install `django-pgsnoop`, with extras such as `django-pgsnoop[async,strawberry]`, from your package index, or `pip install .` from this checkout. Add `"django.contrib.postgres"` and `"pgsnoop"` to `INSTALLED_APPS`.
+Requires Python 3.11+, Django 5.2 to 6.1, PostgreSQL 14+ (15+ with Django 6) with a UTF-8 database encoding, and psycopg 3. Install `django-pgsnoop`, with extras such as `django-pgsnoop[async,strawberry]`, from your package index, or `pip install .` from this checkout. Add `"django.contrib.postgres"` and `"pgsnoop"` to `INSTALLED_APPS`.
 
 Create a `search_indexes.py` module in your Django app. pgsnoop discovers these modules at startup.
 
@@ -80,7 +80,7 @@ python manage.py migrate
 python manage.py pgsnoop_rebuild customers.Customer
 ```
 
-`pgsnoop_makemigrations` writes one migration per app with frozen, reversible trigger SQL and dependencies on every table that SQL reads. Run it again after changing an index: it removes the previous frozen SQL and installs the new version, and it removes the triggers of unregistered indexes. Use `--check` in CI. `check --deploy` reports missing trigger migrations (`pgsnoop.E005`) and, with `--database`, missing, disabled, or out-of-date triggers in the database. `pgsnoop_sql app.Model` prints the SQL for review. The command renders PostgreSQL column types without connecting, so it also works with SQLite settings.
+`pgsnoop_makemigrations` writes one migration per app with frozen, reversible trigger SQL and dependencies on every table that SQL reads. Run it again after changing an index: it removes the previous frozen SQL and installs the new version, and it removes the triggers of unregistered indexes. Use `--check` in CI. `check --deploy` reports missing trigger migrations (`pgsnoop.E005`) and, with `--database`, missing, disabled, or out-of-date triggers in the database and a database encoding other than UTF-8. `pgsnoop_sql app.Model` prints the SQL for review. The command renders PostgreSQL column types without connecting, so it also works with SQLite settings.
 
 pgsnoop’s own migrations and the generated trigger migrations run only on PostgreSQL. On other databases they record the model state and create nothing, so a project can keep a SQLite test configuration. Search itself requires PostgreSQL.
 
@@ -207,6 +207,8 @@ PGSNOOP_OPTIONS = {
 ```
 
 Use a dedicated alias connected to the same primary database and schema as the source and index. Read replicas can lag permission revocations. Querysets supplied in `filters` must use the chosen alias. Per-call `using=` and `options=SearchOptions(...)` override the defaults. Search settings are transaction-local and honor a shorter connection statement timeout. Outside a transaction, with Django’s default client-side parameter binding, each search statement carries its settings in the same message and runs as its own implicit transaction, so a selective search needs one round trip. Inside `atomic()` or with `server_side_binding`, search uses a transaction and restores the caller’s settings. Maintenance commands use `--database` to select the write connection.
+
+Server-side prepared statements let PostgreSQL reuse the parse and plan of repeated search statements, including the compiled policy SQL. Enable them on the search alias with `"OPTIONS": {"server_side_binding": True, "prepare_threshold": 5}`; native async search uses the same options. Each search then needs a transaction, so it costs one more round trip. On the loopback 120,000-document benchmark, selective searches and misses were 5–18% faster at p50, for example a miss went from 31.0 to 25.2 ms, and broad searches were unchanged. Identifier and title prefixes are matched as byte-order ranges, so a generic plan still uses their B-tree indexes. Forcing custom plans with `plan_cache_mode` removed the gain. Measure over your network before switching, because the extra round trip can outweigh the saved planning time. Behind PgBouncer in transaction pooling mode, prepared statements need PgBouncer 1.21 or later with `max_prepared_statements` set. With older poolers, keep the default client-side binding or set `"prepare_threshold": None`.
 
 ## Async search
 
