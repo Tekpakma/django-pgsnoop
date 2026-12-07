@@ -15,6 +15,7 @@ Unified search for Django models, pages, and actions using PostgreSQL. Search ap
 | [GraphQL](graphql.md) | Strawberry fields. |
 | [Favourites](favorites.md) | Saved objects per user, listed with current data while visible. |
 | [Operations](operations.md) | Trigger migrations, deployment checks, workers, reconcile and rebuild, upgrades, command reference. |
+| [Background indexing](background-indexing.md) | Trigger and outbox mode, running and deploying the worker, monitoring, failures, tests. |
 | [Observability](observability.md) | The search metrics signal and OpenTelemetry spans. |
 | [Performance](performance.md) | Time budget, settings, measured results. |
 | [Testing and benchmarks](testing.md) | Integration tests, command palette and Wagtail tests, benchmarks. |

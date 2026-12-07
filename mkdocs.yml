@@ -26,6 +26,7 @@ nav:
       - favorites.md
   - Operations:
       - operations.md
+      - background-indexing.md
       - observability.md
       - performance.md
       - testing.md

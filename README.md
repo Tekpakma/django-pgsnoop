@@ -87,6 +87,7 @@ The full documentation with the API reference is published at <https://tekpakma.
 - [GraphQL](docs/graphql.md): Strawberry fields
 - [Favourites](docs/favorites.md): saved objects per user, listed with current data
 - [Operations](docs/operations.md): trigger migrations, deployment checks, workers, reconcile and rebuild, upgrades
+- [Background indexing](docs/background-indexing.md): trigger vs outbox mode, running and deploying the worker, monitoring
 - [Observability](docs/observability.md): search metrics and OpenTelemetry spans
 - [Performance](docs/performance.md): time budget, settings, measured results
 - [Testing and benchmarks](docs/testing.md)

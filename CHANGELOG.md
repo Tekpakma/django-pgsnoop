@@ -56,6 +56,17 @@ Release candidate `1.0.0rc1` contains everything below except the entries marked
   eight concurrent writers.
 - rc2: `pgsnoop.outbox.lag()` reports due events, unexpanded related changes and the age of the
   oldest, and `pgsnoop_inspect --json` adds `related_pending` and `oldest_related_age_seconds`.
+- rc2: `pgsnoop_worker` runs as a service: `SIGTERM` and `SIGINT` stop it after the current
+  batch with exit status 0, `--heartbeat-file` is touched at start, after every batch and while
+  idle for health checks, and LISTEN uses a dedicated connection (`--listen-database` selects
+  its alias) with a single warning and polling when it fails. Errors while indexing are logged
+  with their traceback and no longer end a listening worker; only configuration errors exit
+  with status 1. It logs its options and totals at INFO and each batch at DEBUG.
+- rc2: `pgsnoop_inspect --max-lag SECONDS` exits with status 1 when the oldest due outbox work
+  is older, for cron checks and monitoring agents. `lag()` accepts `content_types`.
+- rc2: New documentation page [Background indexing](docs/background-indexing.md): trigger and
+  outbox mode, the worker's guarantees, deployment recipes for Kubernetes, Docker and systemd,
+  scheduler integration, monitoring, failures and tests.
 - rc2: Reconciliation of outbox indexes no longer locks source rows.
 - Identifier and title prefixes are matched as byte-order ranges instead of `LIKE`, so a
   generic plan of a server-side prepared statement keeps using the B-tree index (31.8 ms ->

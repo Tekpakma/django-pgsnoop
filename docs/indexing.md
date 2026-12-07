@@ -47,7 +47,7 @@ A `StoredField` is not searched. Its value is returned in each result’s `metad
 | Locks with `dependencies` | One exclusive advisory lock for all writes to participating tables, held until commit | None |
 | Writer isolation level | READ COMMITTED for related writes | Any |
 
-Trigger mode blocks writes: a write renders documents before it returns, and with dependencies every write to a participating table waits for every other one until it commits. Renaming a country that 10,000 customers reference re-renders 10,000 documents inside the `UPDATE`. Outbox mode does no indexing work in the write and takes no lock for it: a write only upserts or appends queue rows, and the index lags instead. Authorization is evaluated on live data at query time in both modes, so a lagging index never shows an object to a user who may not see it. It can show an object's previous field values until the worker catches up.
+Trigger mode blocks writes: a write renders documents before it returns, and with dependencies every write to a participating table waits for every other one until it commits. Renaming a country that 10,000 customers reference re-renders 10,000 documents inside the `UPDATE`. Outbox mode does no indexing work in the write and takes no lock for it: a write only upserts or appends queue rows, and the index lags instead. Authorization is evaluated on live data at query time in both modes, so a lagging index never shows an object to a user who may not see it. It can show an object's previous field values until the worker catches up. [Background indexing](background-indexing.md#trigger-mode-and-outbox-mode) covers the guarantees and how to choose.
 
 ## SQL triggers
 
@@ -97,7 +97,7 @@ Writes to tables along `dependencies` do not look up the affected roots. When an
 
 Before rendering, a worker expands these changes with one SQL statement per path. The statement selects the roots that reach the changed keys in committed data, queues them as ordinary root events, and removes the expanded changes. Until then, affected documents keep their previous content; after expansion they are hidden until republished, like any pending document. A change that fans out to many roots costs the writer one queue row and the worker one statement plus the rendering. Writes to a table that is also a dependency of a trigger-mode index still take that index's lock.
 
-Run the worker as described in [Operations](operations.md#workers-and-maintenance).
+Run the worker as described in [Background indexing](background-indexing.md), which also covers deployment, monitoring, and tests.
 
 ### Inputs outside the declared dependencies
 
