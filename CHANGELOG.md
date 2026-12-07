@@ -15,8 +15,6 @@
   index to start from another manager.
 - `PGSNOOP_ASYNC_POOL` accepts `max_size` and `max_idle`; `min_size` is ignored, other options
   raise `ImproperlyConfigured`. `psycopg-pool` is no longer needed; the `async` extra is empty.
-- `DEFAULT_STRATEGIES` includes `FullTextPrefixMatch()` (tier 55), so a partly typed final word
-  matches before trigram similarity. Remove it from `strategies=` for whole-word ranking only.
 
 ### Changes
 
@@ -24,6 +22,9 @@
   generic plan of a server-side prepared statement keeps using the B-tree index (31.8 ms ->
   0.8 ms for an identifier prefix statement). The ranges need a UTF-8 database. The README
   describes settings for prepared statements and PgBouncer.
+- `FullTextPrefixMatch(fallback_only=True)` runs the final-word prefix tier only when earlier
+  tiers found no authorized model hit. The tier stays opt-in: as a default it ran one more
+  statement per search and raised incomplete searches under eight-client load.
 - Async search keeps its own small connection pool per event loop without background tasks. It
   closes with the loop, so `asyncio.run()` and `async_to_sync()` from WSGI views and task
   workers no longer leak connections. Waiting for and opening a connection count against the

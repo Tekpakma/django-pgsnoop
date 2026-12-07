@@ -98,6 +98,7 @@ class FullTextPrefixMatch:
     """Expand the final word for search-as-you-type on the existing search vector."""
 
     min_length: int = 2
+    fallback_only: bool = False
     tier: ClassVar[int] = Tier.FULL_TEXT_PREFIX
 
     def __post_init__(self):
@@ -148,6 +149,5 @@ DEFAULT_STRATEGIES = (
     TitleMatch(),
     TitleMatch(prefix=True),
     FullTextMatch(),
-    FullTextPrefixMatch(),
     FuzzyMatch(),
 )

@@ -543,6 +543,12 @@ class SearchPlan:
                         )
                     ):
                         continue
+                if (
+                    type(strategy) is FullTextPrefixMatch
+                    and strategy.fallback_only
+                    and any(hit.model is not None for hit in self.results)
+                ):
+                    continue
                 match = strategy.match(self.search_query, self.documents, limit=remaining)
                 if match is None:
                     continue

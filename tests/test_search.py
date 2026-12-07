@@ -42,6 +42,7 @@ from pgsnoop.strategies import (
     FuzzyMatch,
     IdentifierMatch,
     Match,
+    TitleMatch,
 )
 
 from .catalog.models import Article, Contract, Customer, Permission, PrivateNote
@@ -308,6 +309,16 @@ class SearchTests(TestCase):
             fuzzy.assert_not_called()
             self.assertEqual(find("terminal van", models=[Customer], strategies=strategies), [])
             fuzzy.assert_called_once()
+
+    def test_fallback_only_word_prefix_runs_without_earlier_model_hits(self):
+        titled = self.customer("Harbor terminal")
+        completion = self.customer("Importer", description="harbor terminals overview")
+        strategies = [TitleMatch(), FullTextPrefixMatch(fallback_only=True)]
+        hits = find("harbor terminal", models=[Customer], strategies=strategies)
+        self.assertEqual([hit.object_id for hit in hits], [str(titled.pk)])
+        hits = find("harbor termin", models=[Customer], strategies=strategies)
+        self.assertCountEqual([hit.object_id for hit in hits], [str(titled.pk), str(completion.pk)])
+        self.assertEqual({hit.tier for hit in hits}, {Tier.FULL_TEXT_PREFIX})
 
     def test_query_is_plain_text_and_prefix_wildcards_are_literals(self):
         literal = self.customer("Percent", "A%_7-123")
