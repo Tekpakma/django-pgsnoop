@@ -104,6 +104,72 @@ test_uvloop:
     PGSNOOP_TEST_UVLOOP: "1"
     EXTRA_PACKAGES: uvloop
 
+# The suite, vector tests included, under branch coverage. Fails when coverage drops by more
+# than about one point below the 96.5% measured for the 1.0 release (Windows-only paths
+# such as the Proactor loop check are not reached here).
+test_coverage:
+  extends: .integration-test
+  variables:
+    PYTHON_VERSION: "3.13"
+    DJANGO_VERSION: "6.1"
+    POSTGRES_IMAGE: pgvector/pgvector:pg17
+    PGSNOOP_TEST_VECTOR: "1"
+    EXTRAS: test,vector
+    EXTRA_PACKAGES: coverage
+    COVERAGE_FAIL_UNDER: "95.5"
+  script:
+    - uv venv
+    - uv pip install -e ".[$EXTRAS]" "django~=$DJANGO_VERSION.0" $EXTRA_PACKAGES
+    - uv run --no-sync python -m coverage run --branch --source=pgsnoop -m django test tests --settings=tests.settings --noinput
+    - uv run --no-sync python -m coverage xml
+    - uv run --no-sync python -m coverage report --precision=1 --fail-under=$COVERAGE_FAIL_UNDER
+  coverage: '/^TOTAL\s.*\s(\d+(?:\.\d+)?)%$/'
+  artifacts:
+    when: always
+    reports:
+      coverage_report:
+        coverage_format: cobertura
+        path: coverage.xml
+
+# Search through PgBouncer in transaction pooling mode with tests/settings_pgbouncer.py.
+# --keepdb: PgBouncer keeps server connections to the test database, so dropping it fails.
+# Tests tagged direct_connection inspect their own PostgreSQL session and are left out.
+test_pgbouncer:
+  extends: .integration-test
+  # New and not run in CI yet. Make it blocking once it has passed.
+  allow_failure: true
+  services:
+    - name: postgres:18
+      alias: postgres
+    - name: edoburu/pgbouncer:v1.26.1-p0
+      alias: pgbouncer
+      variables:
+        DB_HOST: postgres
+        DB_PORT: "5432"
+        DB_USER: postgres
+        DB_PASSWORD: pgsnoop
+        AUTH_TYPE: scram-sha-256
+        POOL_MODE: transaction
+        # Not 5432: services share one network namespace on the Kubernetes executor.
+        LISTEN_PORT: "6432"
+        MAX_CLIENT_CONN: "200"
+        DEFAULT_POOL_SIZE: "20"
+        HEALTHCHECK_TCP_PORT: "6432"
+  variables:
+    # Lets the PgBouncer service reach the postgres service on the Docker executor.
+    FF_NETWORK_PER_BUILD: "true"
+    PYTHON_VERSION: "3.13"
+    DJANGO_VERSION: "6.1"
+    # Not PGPORT, which the postgres service would also read as its own port.
+    PGSNOOP_PGBOUNCER_HOST: pgbouncer
+    PGSNOOP_PGBOUNCER_PORT: "6432"
+  script:
+    - uv venv
+    - uv pip install ".[$EXTRAS]" "django~=$DJANGO_VERSION.0" $EXTRA_PACKAGES
+    - >-
+      uv run --no-sync python -m django test tests --settings=tests.settings_pgbouncer
+      --noinput --keepdb --exclude-tag direct_connection
+
 demo_browser:
   stage: test
   image: mcr.microsoft.com/playwright:v1.64.1-noble

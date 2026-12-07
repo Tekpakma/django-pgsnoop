@@ -5,7 +5,7 @@ from unittest.mock import patch
 from django.db.models import BooleanField, F, FloatField, Q, Window
 from django.db.models.expressions import RawSQL
 from django.db.models.functions import RowNumber
-from django.test import TransactionTestCase
+from django.test import TransactionTestCase, tag
 
 from pgsnoop import LookupTimeout, ProviderHit, SearchContext, SearchOptions, Tier, search
 from pgsnoop.aio import aclose
@@ -180,6 +180,8 @@ class AsyncSearchTests(TransactionTestCase):
             [hit.title for hit in await search.alookup(**arguments)], [self.exact.name]
         )
 
+    # Terminates the backends of the test database, which needs direct PostgreSQL sessions.
+    @tag("direct_connection")
     @closing_pools
     async def test_retries_once_when_a_pooled_connection_was_closed(self):
         from asgiref.sync import sync_to_async

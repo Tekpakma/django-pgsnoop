@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from asgiref.sync import async_to_sync
 from django.db import connection, models, transaction
-from django.test import SimpleTestCase, TestCase, TransactionTestCase
+from django.test import SimpleTestCase, TestCase, TransactionTestCase, tag
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
@@ -146,6 +146,8 @@ class PoolLifecycleTests(TransactionTestCase):
             )
             return cursor.fetchone()[0]
 
+    # Counts PostgreSQL backends, so the client's connections must be server sessions.
+    @tag("direct_connection")
     def test_pools_of_short_lived_event_loops_close_with_their_loop(self):
         Customer.objects.create(name="Pooled", business_id="POOL-1", owner=1)
         before = self.connections_to_this_database()
