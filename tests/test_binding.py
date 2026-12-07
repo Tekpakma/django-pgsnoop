@@ -9,7 +9,7 @@ from copy import deepcopy
 
 import psycopg
 from django.db import DEFAULT_DB_ALIAS, connections, transaction
-from django.test import TransactionTestCase
+from django.test import TransactionTestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 
 from pgsnoop import SearchContext, SearchOptions, Tier, search
@@ -169,6 +169,8 @@ class ServerSideBindingTests(TransactionTestCase):
             cursor.execute("SHOW work_mem")
             self.assertNotEqual(cursor.fetchone()[0], "2MB")
 
+    # The first lookup prepares its statements on a fresh connection; allow more than 100 ms.
+    @override_settings(PGSNOOP_LOOKUP_TIMEOUT_MS=2000)
     def test_lookup_applies_policies_and_restores_settings(self):
         before = session_state(self.bound)
         references = [(Customer, self.hidden.pk), ("catalog.contract", self.contract.pk)]

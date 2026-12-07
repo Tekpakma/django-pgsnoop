@@ -20,7 +20,10 @@ class ThreadModeTests(TestCase):
             name="Uncommitted", owner=1, business_id="TX-1"
         )
         rows = await search.asearch(
-            query="TX-1", context=CONTEXT, options=SearchOptions(jit=False, work_mem_kb=1024)
+            query="TX-1",
+            context=CONTEXT,
+            # A generous budget: the first search in the thread may set up its connection.
+            options=SearchOptions(jit=False, work_mem_kb=1024, timeout_ms=2000),
         )
         self.assertEqual(
             [(row.object_id, row.tier) for row in rows], [(str(customer.pk), Tier.IDENTIFIER)]
