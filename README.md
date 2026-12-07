@@ -76,6 +76,8 @@ To try a command palette on 150,000 generated records, run `./demo/run.sh` from 
 
 ## Documentation
 
+The full documentation with the API reference is published at <https://tekpakma.github.io/django-pgsnoop/>. The pages:
+
 - [Getting started](docs/getting-started.md)
 - [Authorization](docs/authorization.md): policies, managers, what the index may contain
 - [Indexing](docs/indexing.md): fields, dependencies, stored fields, SQL triggers, Python outbox
@@ -95,7 +97,7 @@ To try a command palette on 150,000 generated records, run `./demo/run.sh` from 
 - [Changelog](CHANGELOG.md), including upgrade notes
 - [Security policy](SECURITY.md)
 
-To build the documentation site with the API reference:
+To build the site locally:
 
 ```sh
 uvx --with mkdocs-material --with "mkdocstrings[python]" mkdocs build --strict

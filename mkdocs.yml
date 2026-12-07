@@ -1,5 +1,6 @@
 site_name: django-pgsnoop
 site_description: Authorization-aware multi-model search for Django and PostgreSQL
+site_url: https://tekpakma.github.io/django-pgsnoop/
 repo_url: https://github.com/Tekpakma/django-pgsnoop
 repo_name: Tekpakma/django-pgsnoop
 edit_uri: ""

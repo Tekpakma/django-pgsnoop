@@ -32,6 +32,7 @@ classifiers = [
 dependencies = ["Django>=5.2,<6.2", "psycopg>=3.1.12"]
 
 [project.urls]
+Documentation = "https://tekpakma.github.io/django-pgsnoop/"
 Repository = "https://github.com/Tekpakma/django-pgsnoop"
 Mirror = "https://gitlab.devops.telekom.de/saphybridcloud/cosmos-packages/django-pgsnoop"
 Changelog = "https://github.com/Tekpakma/django-pgsnoop/blob/main/CHANGELOG.md"
