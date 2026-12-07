@@ -33,6 +33,24 @@ lint:
     - uvx ruff check pgsnoop tests demo
     - uvx ruff format --check pgsnoop tests demo
 
+# The package ships py.typed, so its annotations must hold for users' type checkers.
+typecheck:
+  extends: .uv
+  stage: test
+  script:
+    - >-
+      uvx --with django-stubs --with "psycopg[binary]" --with strawberry-graphql
+      --with asgiref --with pgvector mypy
+
+# Known vulnerabilities in the dependencies the package allows, at their newest versions.
+audit:
+  extends: .uv
+  stage: test
+  script:
+    - uv pip compile pyproject.toml --extra strawberry --extra vector -o audit-requirements.txt
+    - uvx pip-audit --requirement audit-requirements.txt
+  allow_failure: true
+
 # The integration tests need a real PostgreSQL; each row covers a supported combination.
 .integration-test:
   extends: .uv
