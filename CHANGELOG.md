@@ -1,6 +1,8 @@
 # Changelog
 
-## 1.0.0
+## 1.0.0 (unreleased)
+
+Release candidate `1.0.0rc1` contains everything below.
 
 ### Upgrade notes
 
