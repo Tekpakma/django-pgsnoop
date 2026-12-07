@@ -15,6 +15,8 @@
   index to start from another manager.
 - `PGSNOOP_ASYNC_POOL` accepts `max_size` and `max_idle`; `min_size` is ignored, other options
   raise `ImproperlyConfigured`. `psycopg-pool` is no longer needed; the `async` extra is empty.
+- `DEFAULT_STRATEGIES` includes `FullTextPrefixMatch()` (tier 55), so a partly typed final word
+  matches before trigram similarity. Remove it from `strategies=` for whole-word ranking only.
 
 ### Changes
 

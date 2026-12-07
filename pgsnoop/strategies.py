@@ -148,5 +148,6 @@ DEFAULT_STRATEGIES = (
     TitleMatch(),
     TitleMatch(prefix=True),
     FullTextMatch(),
+    FullTextPrefixMatch(),
     FuzzyMatch(),
 )

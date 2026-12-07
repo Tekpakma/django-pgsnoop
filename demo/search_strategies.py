@@ -25,4 +25,6 @@ def palette_strategies(
         if type(strategy) is FuzzyMatch:
             strategy = replace(strategy, fallback_only=True)
         configured.append(strategy)
-    return (*configured, WORD_PREFIX)
+    if not any(type(strategy) is FullTextPrefixMatch for strategy in configured):
+        configured.append(WORD_PREFIX)
+    return tuple(configured)
