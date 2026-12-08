@@ -27,6 +27,16 @@ class Column:
 
 
 @dataclass(frozen=True, slots=True)
+class KeyColumn:
+    """A column whose values become access keys in `namespace`."""
+
+    namespace: str
+    source: str
+    column: str
+    relation: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class Definition:
     model: type[models.Model]
     index: SearchIndex
@@ -34,6 +44,12 @@ class Definition:
     # Every declared relation path and its prefixes, parents first, mapped to the foreign key
     # of its last hop: "stack" -> Server.stack, "stack__businessgroup" -> Stack.businessgroup.
     relations: dict[str, models.ForeignKey]
+    access: tuple[KeyColumn, ...] = ()
+
+    @property
+    def projected(self) -> tuple[Column | KeyColumn, ...]:
+        """Every column a document is rendered from."""
+        return (*self.columns, *self.access)
 
 
 def parent(path: str) -> str | None:
@@ -99,16 +115,12 @@ def definition(model: type[models.Model], index: SearchIndex) -> Definition:
     columns = []
     declared: dict[str, TextField | StoredField] = {**fields, **stored}
     for name, field in declared.items():
-        path = field.source.split("__")
-        relation_name = "__".join(path[:-1]) or None
-        if relation_name is not None and relation_name not in relations:
-            raise ValueError(f"Declare relational dependency {relation_name!r} for {name!r}.")
+        relation_name = _relation_name(relations, field.source, name)
         if index.synchronization == "outbox":
             continue
-        opts_for_field = relations[relation_name].related_model._meta if relation_name else opts
-        # Reverse relations have no column and fail the concrete check below.
-        source: Any = opts_for_field.pk if path[-1] == "pk" else opts_for_field.get_field(path[-1])
-        if not source.concrete or (source.is_relation and path[-1] != source.attname):
+        source = _resolve(opts, relations, relation_name, field.source)
+        last = field.source.rpartition("__")[2]
+        if not source.concrete or (source.is_relation and last != source.attname):
             raise ValueError(f"{field.source!r} must resolve to a scalar database column.")
         target = source.target_field if source.is_relation else source
         if source.generated or not isinstance(
@@ -128,4 +140,51 @@ def definition(model: type[models.Model], index: SearchIndex) -> Definition:
             )
         address = isinstance(target, models.GenericIPAddressField)
         columns.append(Column(field, name, source.column, relation_name, address))
-    return Definition(model, index, tuple(columns), relations)
+    return Definition(model, index, tuple(columns), relations, _access(opts, relations, index))
+
+
+def _relation_name(relations, path, name):
+    """The declared relation path a field source reads through, or None for the root."""
+    relation_name = path.rpartition("__")[0] or None
+    if relation_name is not None and relation_name not in relations:
+        raise ValueError(f"Declare relational dependency {relation_name!r} for {name!r}.")
+    return relation_name
+
+
+def _resolve(opts, relations, relation_name, path):
+    """The model field a source ends at. Reverse relations have no column and fail the
+    concrete checks of the callers."""
+    last = path.rpartition("__")[2]
+    opts_for_field = relations[relation_name].related_model._meta if relation_name else opts
+    source: Any = opts_for_field.pk if last == "pk" else opts_for_field.get_field(last)
+    return source
+
+
+def _access(opts, relations, index):
+    keys = index.access_key_fields()
+    if not keys:
+        return ()
+    if type(index).access_keys is SearchIndex.access_keys:
+        raise ValueError("An index that declares access keys must override access_keys().")
+    access = []
+    for name, field in keys.items():
+        for path in field.sources:
+            relation_name = _relation_name(relations, path, name)
+            source = _resolve(opts, relations, relation_name, path)
+            target = source.target_field if source.is_relation else source
+            if (
+                not source.concrete
+                or (source.is_relation and path.rpartition("__")[2] != source.attname)
+                or source.generated
+                or not isinstance(
+                    target,
+                    (models.CharField, models.TextField, models.IntegerField, models.UUIDField),
+                )
+            ):
+                raise ValueError(
+                    f"Access key source {path!r} must be an integer, UUID or character column."
+                )
+            access.append(KeyColumn(field.namespace or name, path, source.column, relation_name))
+    if len(access) > 16:
+        raise ValueError("Declare at most 16 access key sources per search index.")
+    return tuple(access)

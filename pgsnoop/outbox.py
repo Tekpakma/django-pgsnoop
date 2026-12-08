@@ -74,7 +74,7 @@ def enqueue(
             )
 
 
-def _write_document(cursor, event, index, rendered):
+def _write_document(cursor, event, index, rendered, access_keys):
     fields = index.fields()
     values = {}
     weights = []
@@ -95,17 +95,18 @@ def _write_document(cursor, event, index, rendered):
         f"""
         INSERT INTO {DOCUMENT} AS indexed
             (content_type, object_id, title, description, searchable_text, vector,
-             metadata, schema_version, revision)
+             metadata, schema_version, revision, access_keys)
         SELECT %s, %s, {values["title"][0]}, {description}, left(concat_ws(' ', {searchable_text}), 16384),
-               {vector_sql(weights)}, %s::jsonb, %s, 1
+               {vector_sql(weights)}, %s::jsonb, %s, 1, %s::text[]
         FROM (SELECT {projections}) AS fields
-        {document_update_sql()}
+        {document_update_sql(access=True)}
     """,
         [
             event.content_type,
             event.object_id,
             json.dumps(dict(rendered.metadata), allow_nan=False),
             index.schema_version,
+            access_keys,
             *(value for _, value in values.values()),
         ],
     )
@@ -139,8 +140,29 @@ def _savepoint(using):
     return transaction.atomic(using=using) if connection.in_atomic_block else nullcontext()
 
 
+def _attribute(instance, source):
+    value = instance
+    for part in source.split("__"):
+        if value is None:
+            return None
+        value = getattr(value, part)
+    return value
+
+
+def _access_keys(index, instance):
+    """The declared access keys of an instance, sorted like the trigger SQL sorts them."""
+    keys = set()
+    for name, field in index.access_key_fields().items():
+        for source in field.sources:
+            value = _attribute(instance, source)
+            if value is not None:
+                keys.add(f"{field.namespace or name}:{value}")
+    return sorted(keys)
+
+
 def _render(event, using, indexes):
-    """Render the current state of an event's object, or None when it no longer exists."""
+    """Render the current state of an event's object and its access keys, or None when the
+    object no longer exists."""
     model, index = indexes[event.content_type]
     source = model._base_manager.using(using)
     if index.dependencies:
@@ -151,7 +173,7 @@ def _render(event, using, indexes):
     rendered = index.render(instance)
     if not isinstance(rendered, RenderedDocument):
         raise TypeError("An outbox renderer must return RenderedDocument.")
-    return rendered
+    return rendered, _access_keys(index, instance)
 
 
 def _publish(event, using, indexes, rendered):
@@ -168,7 +190,7 @@ def _publish(event, using, indexes, rendered):
                 [event.content_type, event.object_id],
             )
         else:
-            _write_document(cursor, event, indexes[event.content_type][1], rendered)
+            _write_document(cursor, event, indexes[event.content_type][1], *rendered)
         cursor.execute(
             f"""
             WITH current AS (

@@ -45,7 +45,9 @@ class SearchStats:
     `kind` is `"search"` or `"search_deferred"`. `tier_ms` maps each tier that ran to its
     wall time in milliseconds, including database round trips and providers. `complete` is
     False when the time budget ran out or a provider failed; `failed_providers` lists the keys
-    of providers that raised or ran out of time.
+    of providers that raised or ran out of time. `denied` counts candidates found through
+    stored access keys that the live policy rejected, for example while keys still lag
+    behind a move to another group.
     """
 
     kind: str = "search"
@@ -56,6 +58,7 @@ class SearchStats:
     results: int = 0
     complete: bool = True
     failed_providers: list[str] = field(default_factory=list)
+    denied: int = 0
 
 
 _current: ContextVar[SearchStats | None] = ContextVar("pgsnoop_search_stats", default=None)
@@ -76,6 +79,8 @@ def _attributes(stats: SearchStats) -> dict[str, Any]:
     }
     if stats.failed_providers:
         attributes["pgsnoop.failed_providers"] = stats.failed_providers
+    if stats.denied:
+        attributes["pgsnoop.denied"] = stats.denied
     for tier, elapsed in stats.tier_ms.items():
         attributes[f"pgsnoop.tier.{tier}.ms"] = elapsed
     return attributes

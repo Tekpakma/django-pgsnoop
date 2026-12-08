@@ -28,6 +28,7 @@ from django.db.models.lookups import Exact, In
 from django.db.models.sql.where import WhereNode
 
 from .models import OutboxEvent
+from .statements import Statement, values_statement
 
 
 def query_cancelled(error):
@@ -54,6 +55,56 @@ def resolve_scopes(registry, sources, context, using):
             model: registry.indexes[model].scope_queryset(source, context)
             for model, source in sources.items()
         }
+
+
+def _allowed_keys(index, any_of, all_of):
+    """Validate an index's allowed and required keys: (frozenset or None, frozenset)."""
+
+    def keys(values, name):
+        if isinstance(values, (str, bytes)) or not all(type(key) is str for key in values):
+            raise TypeError(f"{type(index).__name__}.{name}() must return a collection of strings.")
+        return frozenset(values)
+
+    return (
+        None if any_of is None else keys(any_of, "access_keys"),
+        keys(all_of, "required_access_keys"),
+    )
+
+
+def resolve_access(registry, models, context, using):
+    """The allowed and required keys per model of the indexes that declare access keys."""
+    keyed = [model for model in models if registry.indexes[model].access_key_fields()]
+    with _policy_savepoint(using) if keyed else nullcontext():
+        return {
+            model: _allowed_keys(
+                index := registry.indexes[model],
+                index.access_keys(context),
+                index.required_access_keys(context),
+            )
+            for model in keyed
+        }
+
+
+async def aresolve_access(registry, models, context, using, *, thread_bound):
+    keyed = [model for model in models if registry.indexes[model].access_key_fields()]
+    guard = _async_policy_savepoint(using) if keyed and thread_bound else nullcontext()
+    access = {}
+    async with guard:
+        for model in keyed:
+            index = registry.indexes[model]
+            access[model] = _allowed_keys(
+                index, await index.aaccess_keys(context), index.required_access_keys(context)
+            )
+    return access
+
+
+def without_hidden(sources, access):
+    """Leave out models whose context may see no key; their policy is never evaluated."""
+    return {
+        model: source
+        for model, source in sources.items()
+        if model not in access or access[model][0] is None or access[model][0]
+    }
 
 
 @asynccontextmanager
@@ -202,15 +253,24 @@ def queryset_keys(queryset):
     return Subquery(queryset.values("pk"))
 
 
-def authorized_documents(documents, scopes, filters):
+def authorized_documents(documents, scopes, filters, access=None):
+    """Documents the scopes allow. For models in `access`, the stored access keys stand in
+    for the policy; search confirms those results with `verification_statement()`."""
+    access = access or {}
     predicate = Q(pk__in=[])
     for model, (index, scope) in scopes.items():
         label = model._meta.label_lower
         pk = model._meta.pk
         branch = Q(content_type=label, schema_version=index.schema_version)
+        if model in access:
+            any_of, all_of = access[model]
+            if any_of is not None:
+                branch &= Q(access_keys__overlap=sorted(any_of))
+            if all_of:
+                branch &= Q(access_keys__contains=sorted(all_of))
         # CASE protects integer and UUID casts across models in the same SQL statement.
         # Preserve the policy's chosen rows when adding a PK filter would change its semantics.
-        if _needs_membership(scope.query):
+        elif _needs_membership(scope.query):
             source_pk = Case(When(content_type=label, then=Cast("object_id", pk)), output_field=pk)
             branch &= Q(In(source_pk, _SelectedKeys(scope, output_field=pk)))
         else:
@@ -232,3 +292,32 @@ def authorized_documents(documents, scopes, filters):
             branch &= Q(~Exists(pending))
         predicate |= branch
     return documents.filter(predicate)
+
+
+def verification_statement(scopes, wanted, using):
+    """One statement that returns the (label, object ID) pairs among `wanted`, a mapping of
+    model to object IDs, that the live policies still allow, like hydration checks them."""
+    branches: list[str] = []
+    params: list[object] = []
+    for model, ids in wanted.items():
+        _, scope = scopes[model]
+        if _needs_membership(scope.query) or scope.query.select_for_update:
+            source = (
+                model._base_manager.using(using)
+                .filter(pk__in=ids)
+                .filter(pk__in=queryset_keys(scope))
+            )
+        else:
+            source = scope.filter(pk__in=ids)
+        statement = values_statement(source.order_by().values("pk"))
+        if statement is None:
+            continue
+        branches.append(
+            f"SELECT %s::text, verified.pk::text FROM ({statement.sql}) AS verified(pk)"
+        )
+        params.extend((model._meta.label_lower, *statement.params))
+    if not branches:
+        return None
+    return Statement(
+        " UNION ALL ".join(branches), tuple(params), lambda rows: [tuple(row) for row in rows]
+    )

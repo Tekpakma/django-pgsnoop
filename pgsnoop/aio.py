@@ -19,7 +19,7 @@ from django.core.exceptions import ImproperlyConfigured
 from django.db import OperationalError, connections
 from psycopg import sql
 
-from .authorization import aresolve_scopes, query_cancelled
+from .authorization import aresolve_access, aresolve_scopes, query_cancelled, without_hidden
 from .engine import (
     Configure,
     Messages,
@@ -305,8 +305,11 @@ async def aexecute(
 
     async def build():
         try:
-            policies = await aresolve_scopes(
+            access = await aresolve_access(
                 registry, sources, context, using, thread_bound=thread_bound
+            )
+            policies = await aresolve_scopes(
+                registry, without_hidden(sources, access), context, using, thread_bound=thread_bound
             )
         except (OperationalError, psycopg.errors.QueryCanceled) as error:
             if not query_cancelled(error):
@@ -327,6 +330,7 @@ async def aexecute(
             hydrate=hydrate,
             embedding=embedding,
             nested=False,
+            access=access,
         )
 
     plan = await build()

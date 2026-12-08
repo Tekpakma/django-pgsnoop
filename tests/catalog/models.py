@@ -61,3 +61,46 @@ class Shipment(models.Model):
     title = models.CharField(max_length=200)
     # References a unique column other than the primary key.
     supplier = models.ForeignKey(Supplier, to_field="code", null=True, on_delete=models.SET_NULL)
+
+
+# Objects belong to groups through foreign key paths of different lengths, as in an
+# inventory where users see the objects of the groups they are members of.
+class Group(models.Model):
+    name = models.CharField(max_length=100)
+
+
+class Network(models.Model):
+    name = models.CharField(max_length=100)
+    group = models.ForeignKey(Group, on_delete=models.CASCADE)
+
+
+class Subnet(models.Model):
+    name = models.CharField(max_length=100)
+    network = models.ForeignKey(Network, on_delete=models.CASCADE)
+
+
+class Stack(models.Model):
+    name = models.CharField(max_length=100)
+    group = models.ForeignKey(Group, on_delete=models.CASCADE)
+
+
+class Server(models.Model):
+    name = models.CharField(max_length=100)
+    stack = models.ForeignKey(Stack, on_delete=models.CASCADE)
+
+
+class Address(models.Model):
+    address = models.CharField(max_length=64)
+    server = models.ForeignKey(Server, null=True, on_delete=models.SET_NULL)
+    subnet = models.ForeignKey(Subnet, null=True, on_delete=models.SET_NULL)
+
+
+class Pool(models.Model):
+    name = models.CharField(max_length=100)
+    subnet = models.ForeignKey(Subnet, on_delete=models.CASCADE)
+
+
+class VirtualAddress(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid4)
+    name = models.CharField(max_length=100)
+    pool = models.ForeignKey(Pool, on_delete=models.CASCADE)

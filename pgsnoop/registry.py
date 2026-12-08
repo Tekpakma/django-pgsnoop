@@ -1,10 +1,10 @@
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, ClassVar, Generic, Literal, TypedDict, TypeVar, Unpack
 from urllib.parse import quote
 
 from django.db.models import Model, QuerySet
 
-from .fields import StoredField, TextField
+from .fields import AccessKey, StoredField, TextField
 from .observability import observe
 from .types import (
     RenderedDocument,
@@ -77,6 +77,12 @@ class SearchIndex(Generic[ModelT]):
         return cls._declared(StoredField)
 
     @classmethod
+    def access_key_fields(cls) -> dict[str, AccessKey]:
+        """The declared access keys by attribute name. An index that declares any
+        authorizes search with `access_keys()` and confirms the final page live."""
+        return cls._declared(AccessKey)
+
+    @classmethod
     def _declared(cls, kind):
         fields = {}
         for base in reversed(cls.__mro__):
@@ -100,6 +106,26 @@ class SearchIndex(Generic[ModelT]):
         """Async search entry point for policies. Await any lookups, then return a lazy
         queryset. The default calls scope_queryset(), which must not query the database."""
         return self.scope_queryset(queryset, context)
+
+    def access_keys(self, context: SearchContext) -> Collection[str] | None:
+        """For indexes that declare `AccessKey`s: the keys `context` may see. Search
+        returns documents that carry at least one of them; None allows every document and an
+        empty collection none. Build keys with the declared field, e.g.
+        `self.group.key(pk)`. Search still confirms every returned object with
+        `scope_queryset()`, so keys only make search faster and never grant visibility.
+        The default allows nothing."""
+        return ()
+
+    async def aaccess_keys(self, context: SearchContext) -> Collection[str] | None:
+        """Async search entry point for `access_keys()`, which it calls by default."""
+        return self.access_keys(context)
+
+    def required_access_keys(self, context: SearchContext) -> Collection[str]:
+        """Keys a document must all carry to be found, to narrow the search to e.g. a
+        chosen group without a queryset filter. Narrowing reads the stored keys, so in
+        outbox mode it lags like other indexed values. It must not query the database.
+        The default requires none."""
+        return ()
 
     def render(self, instance: ModelT) -> RenderedDocument:
         """Project an instance for the outbox. Override it when values need Python logic."""

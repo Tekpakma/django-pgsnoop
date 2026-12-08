@@ -1,8 +1,28 @@
 from django.db.models import Q
 
-from pgsnoop import KeywordField, RenderedDocument, SearchIndex, StoredField, TextField, search
+from pgsnoop import (
+    AccessKey,
+    KeywordField,
+    RenderedDocument,
+    SearchIndex,
+    StoredField,
+    TextField,
+    search,
+)
 
-from .models import Article, Contract, Customer, PrivateNote, Shipment
+from .models import (
+    Address,
+    Article,
+    Contract,
+    Customer,
+    Network,
+    Pool,
+    PrivateNote,
+    Server,
+    Shipment,
+    Subnet,
+    VirtualAddress,
+)
 
 
 @search.register(Customer)
@@ -69,3 +89,81 @@ class ShipmentIndex(SearchIndex[Shipment]):
 
     def scope_queryset(self, queryset, context):
         return queryset.filter(owner=context.attributes.get("principal"))
+
+
+class GroupScoped(SearchIndex):
+    """Visible to members of the object's group: `groups` lists the member's groups, None
+    allows every group. `group` optionally narrows the search to one of them."""
+
+    group_paths: tuple[str, ...] = ()
+    group: AccessKey
+
+    def scope_queryset(self, queryset, context):
+        groups = context.attributes.get("groups", ())
+        if groups is None:
+            return queryset
+        allowed = Q(pk__in=[])
+        for path in self.group_paths:
+            allowed |= Q(**{f"{path}__in": groups})
+        return queryset.filter(allowed)
+
+    def access_keys(self, context):
+        groups = context.attributes.get("groups", ())
+        return None if groups is None else {self.group.key(pk) for pk in groups}
+
+    def required_access_keys(self, context):
+        chosen = context.attributes.get("group")
+        return () if chosen is None else {self.group.key(chosen)}
+
+
+@search.register(Network)
+class NetworkIndex(GroupScoped):
+    title = TextField("name", boost=5)
+    group = AccessKey("group_id")
+    group_paths = ("group",)
+
+
+@search.register(Subnet)
+class SubnetIndex(GroupScoped):
+    dependencies = ("network",)
+    title = TextField("name", boost=5)
+    group = AccessKey("network__group_id")
+    group_paths = ("network__group",)
+
+
+@search.register(Server)
+class ServerIndex(GroupScoped):
+    dependencies = ("stack",)
+    title = TextField("name", boost=5)
+    stack_name = StoredField("stack__name")
+    group = AccessKey("stack__group_id")
+    stack = AccessKey("stack_id")
+    group_paths = ("stack__group",)
+
+
+@search.register(Address)
+class AddressIndex(GroupScoped):
+    dependencies = ("server__stack", "subnet__network")
+    title = TextField("address", boost=5)
+    identifier = KeywordField("address", boost=10)
+    server = TextField("server__name")
+    group = AccessKey("server__stack__group_id", "subnet__network__group_id")
+    stack = AccessKey("server__stack_id")
+    group_paths = ("server__stack__group", "subnet__network__group")
+
+
+@search.register(Pool)
+class PoolIndex(GroupScoped):
+    dependencies = ("subnet__network",)
+    title = TextField("name", boost=5)
+    group = AccessKey("subnet__network__group_id")
+    group_paths = ("subnet__network__group",)
+
+
+@search.register(VirtualAddress)
+class VirtualAddressIndex(GroupScoped):
+    synchronization = "outbox"
+    dependencies = ("pool__subnet__network",)
+    title = TextField("name", boost=5)
+    group = AccessKey("pool__subnet__network__group_id")
+    group_paths = ("pool__subnet__network__group",)

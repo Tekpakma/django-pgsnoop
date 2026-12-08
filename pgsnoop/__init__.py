@@ -1,4 +1,4 @@
-from .fields import KeywordField, StoredField, TextField
+from .fields import AccessKey, KeywordField, StoredField, TextField
 from .registry import SearchIndex, SearchRegistry, search
 from .types import (
     LookupTimeout,
@@ -13,6 +13,7 @@ from .types import (
 )
 
 __all__ = [
+    "AccessKey",
     "KeywordField",
     "LookupTimeout",
     "ProviderHit",

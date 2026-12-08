@@ -27,7 +27,10 @@ from .authorization import (
     compiled_filter,
     query_cancelled,
     queryset_keys,
+    resolve_access,
     resolve_scopes,
+    verification_statement,
+    without_hidden,
 )
 from .fields import MAX_FIELD_BOOST, KeywordField
 from .models import SearchDocument
@@ -58,6 +61,13 @@ logger = logging.getLogger("pgsnoop")
 _LARGE_SCOPE_SECONDS = 60.0
 _LARGE_SCOPE_ENTRIES = 4096
 _large_scopes: dict = {}
+
+# Indexes with access keys fetch this many extra rows per tier, so that a result the live
+# policy denies at verification does not normally shorten the page.
+_VERIFY_MARGIN = 5
+# Verification runs even after the budget is spent, then capped at this timeout: without
+# it, the results already found could not be returned.
+_VERIFY_GRACE_MS = 20
 
 
 def _known_large_scope(key):
@@ -251,13 +261,13 @@ def _matching_rows(match, documents, priority, limit):
     )[:limit]
 
 
-def _constant_score_rows(match, documents, scopes, filters, limit):
+def _constant_score_rows(match, documents, scopes, filters, access, limit):
     # The score and model priority are constant within each branch. PostgreSQL can
     # walk the object ID index in the final tie order and stop after enough visible hits.
     branches = [
         _matching_rows(
             match,
-            authorized_documents(documents, {model: entry}, filters),
+            authorized_documents(documents, {model: entry}, filters, access),
             Value(entry[0].priority),
             limit,
         )
@@ -269,7 +279,7 @@ def _constant_score_rows(match, documents, scopes, filters, limit):
     return first.union(*rest, all=True).order_by(*RESULT_ORDER)[:limit] if rest else first
 
 
-def _highest_prefix_rows(match, documents, scopes, filters, limit):
+def _highest_prefix_rows(match, documents, scopes, filters, access, limit):
     # Only current schema versions are eligible, so a model must declare this boost.
     strongest = {
         model: entry
@@ -279,7 +289,7 @@ def _highest_prefix_rows(match, documents, scopes, filters, limit):
             for field in entry[0].fields().values()
         )
     }
-    return _constant_score_rows(match, documents, strongest, filters, limit)
+    return _constant_score_rows(match, documents, strongest, filters, access, limit)
 
 
 def _word_prefix_probe(match, documents, groups, limit):
@@ -352,6 +362,7 @@ class SearchPlan:
         hydrate,
         embedding,
         nested,
+        access=None,
     ):
         self.query, self.context, self.using, self.limit = query, context, using, limit
         self.hydrate, self.nested = hydrate, nested
@@ -365,10 +376,17 @@ class SearchPlan:
                 checked_queryset(filters[model], model, using)
             if not scope.query.is_empty():
                 scopes[model] = (registry.indexes[model], scope)
+        access = access or {}
+        # Models whose documents are found by their stored access keys. Their results are
+        # confirmed against the live policy before the response can include them.
+        self.access = {model: access[model] for model in scopes if model in access}
+        self._margin = _VERIFY_MARGIN if self.access else 0
+        self._spares: list[SearchResult] = []
+        self._verified = False
 
         self.search_query = SearchQueryInput(query, embedding)
         self.base_documents = SearchDocument.objects.using(using).all()
-        self.documents = authorized_documents(self.base_documents, scopes, filters)
+        self.documents = authorized_documents(self.base_documents, scopes, filters, self.access)
         self.authorized = self.base_documents
         if scopes:
             try:
@@ -411,7 +429,12 @@ class SearchPlan:
         return bool(self.db_tiers)
 
     def response(self):
-        return SearchResponse(self.results, complete=self.complete)
+        results = self.results
+        if self.access and not self._verified:
+            # Only results confirmed by the live policy leave the plan, also when a
+            # cancellation or error ended it before verification.
+            results = [result for result in results if result.model not in self.access]
+        return SearchResponse(results, complete=self.complete)
 
     def _has_time(self):
         if monotonic() >= self.budget.end:
@@ -447,7 +470,8 @@ class SearchPlan:
 
     @cached_property
     def _scope_keys(self):
-        return scope_keys(self.scopes)
+        # Indexes with access keys use the key index instead of reading their policies.
+        return None if self.access else scope_keys(self.scopes)
 
     @cached_property
     def _scope_cache_key(self):
@@ -522,6 +546,8 @@ class SearchPlan:
             remaining = self.limit - len(self.results)
             if remaining <= 0 or not self._has_time():
                 break
+            # Spare rows beyond the page replace results that verification drops.
+            fetch = remaining + self._margin
             strategies = self.db_tiers[tier]
             providers = self.provider_tiers[tier]
             if selected_before is not None and strategies:
@@ -553,7 +579,7 @@ class SearchPlan:
                     and any(hit.model is not None for hit in self.results)
                 ):
                     continue
-                match = strategy.match(self.search_query, self.documents, limit=remaining)
+                match = strategy.match(self.search_query, self.documents, limit=fetch)
                 if match is None:
                     continue
                 rows = []
@@ -579,12 +605,13 @@ class SearchPlan:
                             self.base_documents,
                             self.scopes,
                             self.filters,
-                            remaining,
+                            self.access,
+                            fetch,
                         )
                         if highest is not None:
                             rows = yield from self._fetch(values_statement(highest))
                 if type(strategy) is FullTextPrefixMatch and len(last_word) <= 4:
-                    rows = yield from self._short_word_prefix(match, remaining)
+                    rows = yield from self._short_word_prefix(match, fetch)
                 elif len(rows) < remaining:
                     scope_first = (
                         can_probe_scope
@@ -593,14 +620,14 @@ class SearchPlan:
                     )
                     rows = yield from self._ranked_matches(
                         match,
-                        remaining,
+                        fetch,
                         scope_first=scope_first,
                         optional_timeout_ms=budget.fuzzy_timeout() if supplemental else None,
                     )
                     if type(strategy) is FuzzyMatch and not supplemental and not rows:
                         fallback = strategy._whole_word_match(self.search_query)
                         if fallback is not None:
-                            rows = yield from self._ranked_matches(fallback, remaining)
+                            rows = yield from self._ranked_matches(fallback, fetch)
                 for result in _results(rows, strategy, self.by_label):
                     key = (result.model, result.object_id)
                     if key not in candidates or result.score > candidates[key].score:
@@ -620,6 +647,8 @@ class SearchPlan:
             )
             selected = ranked[:remaining]
             self.results.extend(selected)
+            # Only a tier that fills the page leaves spares, and it is the last tier.
+            self._spares = ranked[remaining:fetch]
             self.stats.tier_ms[int(tier)] = (monotonic() - tier_started) * 1000
             if (
                 self.complete
@@ -641,10 +670,42 @@ class SearchPlan:
                 exclude |= Q(content_type=label, object_id__in=ids)
             if selected_by_model:
                 selected_before = exclude if selected_before is None else selected_before | exclude
+        if self.access:
+            yield from self._verify()
         if self.hydrate and self.results:
             yield from self._hydrate()
         if budget.previous:
             yield Configure(budget.previous)
+
+    def _verify(self):
+        """Keep only results of keyed indexes that the live policies allow.
+
+        Stored keys can lag behind the source data, for example an object moved to another
+        group before a worker re-rendered it, so they only preselect. One statement checks
+        the page and its spares by primary key; denied results are dropped and spares fill
+        their places. If that leaves a full page short, results the stale rows displaced
+        may be missing, so the response is incomplete.
+        """
+        candidates = [*self.results, *self._spares]
+        wanted = defaultdict(list)
+        for result in candidates:
+            if result.model in self.access:
+                wanted[result.model].append(result.object_id)
+        allowed = set()
+        if wanted:
+            statement = verification_statement(self.scopes, wanted, self.using)
+            timeout = None if (yield from self._arm()) else _VERIFY_GRACE_MS
+            rows = yield from self._fetch(statement, optional_timeout_ms=timeout)
+            allowed = {(self.by_label[label][0], object_id) for label, object_id in rows}
+        kept = [
+            result
+            for result in candidates
+            if result.model not in self.access or (result.model, result.object_id) in allowed
+        ]
+        if len(self.results) == self.limit and len(kept) < self.limit:
+            self.complete = False
+        self.stats.denied += len(candidates) - len(kept)
+        self.results, self._spares, self._verified = kept[: self.limit], [], True
 
     def _hydrate(self):
         grouped = defaultdict(list)
@@ -772,7 +833,8 @@ def execute(
     query, options, using, sources = prepared
     connection = connections[using]
     try:
-        policies = resolve_scopes(registry, sources, context, using)
+        access = resolve_access(registry, sources, context, using)
+        policies = resolve_scopes(registry, without_hidden(sources, access), context, using)
     except (OperationalError, QueryCanceled) as error:
         if not query_cancelled(error):
             raise
@@ -792,6 +854,7 @@ def execute(
         hydrate=hydrate,
         embedding=embedding,
         nested=in_transaction(connection),
+        access=access,
     )
     if plan.empty:
         return plan.response()

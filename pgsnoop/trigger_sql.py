@@ -76,7 +76,23 @@ def vector_sql(parts):
     )
 
 
-def document_update_sql():
+def document_update_sql(access=False):
+    """Upsert a document. With access, the access keys are written and compared too; trigger
+    indexes without declared keys leave the column alone, so their frozen SQL is unchanged."""
+    if access:
+        return """
+        ON CONFLICT (content_type, object_id) DO UPDATE SET
+            title = EXCLUDED.title, description = EXCLUDED.description,
+            searchable_text = EXCLUDED.searchable_text, vector = EXCLUDED.vector,
+            metadata = EXCLUDED.metadata, schema_version = EXCLUDED.schema_version,
+            access_keys = EXCLUDED.access_keys, revision = indexed.revision + 1
+        WHERE (indexed.title, indexed.description, indexed.searchable_text,
+               indexed.vector, indexed.metadata, indexed.schema_version, indexed.access_keys)
+          IS DISTINCT FROM
+              (EXCLUDED.title, EXCLUDED.description, EXCLUDED.searchable_text,
+               EXCLUDED.vector, EXCLUDED.metadata, EXCLUDED.schema_version,
+               EXCLUDED.access_keys)
+    """
     return """
         ON CONFLICT (content_type, object_id) DO UPDATE SET
             title = EXCLUDED.title, description = EXCLUDED.description,
@@ -89,6 +105,15 @@ def document_update_sql():
               (EXCLUDED.title, EXCLUDED.description, EXCLUDED.searchable_text,
                EXCLUDED.vector, EXCLUDED.metadata, EXCLUDED.schema_version)
     """
+
+
+def access_keys_sql(values):
+    """A sorted, duplicate-free text[] of the non-null keys among the SQL expressions."""
+    return (
+        'ARRAY(SELECT DISTINCT access_key COLLATE "C" '
+        f"FROM unnest(ARRAY[{', '.join(values)}]::text[]) AS access_key "
+        "WHERE access_key IS NOT NULL ORDER BY 1)"
+    )
 
 
 def sync_function(spec, connection):
@@ -132,6 +157,13 @@ def sync_function(spec, connection):
             keywords.append(
                 f'(left(lower({alias} COLLATE "default"), 512) COLLATE "C", {column.field.boost})'
             )
+    if spec.access:
+        keys = [
+            f"{literal(key.namespace + ':')} || {aliases.get(key.relation, 'root')}."
+            f"{quote(key.column)}::text"
+            for key in spec.access
+        ]
+        projections.append(f"{access_keys_sql(keys)} AS access_keys")
     select_rows = f"""
         SELECT root.{pk}::text AS object_id, {", ".join(projections)}
         FROM {source} root {" ".join(joins)}
@@ -177,6 +209,7 @@ def sync_function(spec, connection):
         if metadata
         else "'{}'::jsonb"
     )
+    access_column, access_value = (", access_keys", ", access_keys") if spec.access else ("", "")
     # A cached generic plan assumes a handful of IDs; bulk writes pass thousands and then get
     # nested loops that are many times slower than a plan for the actual array.
     return f"""
@@ -193,13 +226,13 @@ def sync_function(spec, connection):
           );
         INSERT INTO {DOCUMENT} AS indexed
             (content_type, object_id, title, description, searchable_text, vector,
-             metadata, schema_version, revision)
+             metadata, schema_version, revision{access_column})
         SELECT {label}, object_id, {fields["title"]}, {fields.get("description", "''")},
                left(concat_ws(' ', {", ".join(fields.values())}), 16384), {vector_sql(weights)},
-               {metadata_sql}, {index.schema_version}, 1
+               {metadata_sql}, {index.schema_version}, 1{access_value}
         FROM ({select_rows}) AS fields
         ORDER BY object_id COLLATE "C"
-        {document_update_sql()};
+        {document_update_sql(bool(spec.access))};
         {keyword_sql}
     END;
     $pgsnoop$;
@@ -233,7 +266,7 @@ def _changed_keys(key, columns, outputs):
 def _root_columns(spec):
     """Columns of the root table that can change its own document."""
     columns = [spec.model._meta.pk.column]
-    columns += [column.column for column in spec.columns if column.relation is None]
+    columns += [column.column for column in spec.projected if column.relation is None]
     columns += [
         relation.column for path, relation in spec.relations.items() if parent(path) is None
     ]
@@ -244,7 +277,7 @@ def _path_columns(spec, path):
     """Columns of the table a relation path reaches that can change a root document: the
     referenced key, projected columns, and foreign keys followed further."""
     columns = [spec.relations[path].target_field.column]
-    columns += [column.column for column in spec.columns if column.relation == path]
+    columns += [column.column for column in spec.projected if column.relation == path]
     columns += [
         relation.column for child, relation in spec.relations.items() if parent(child) == path
     ]

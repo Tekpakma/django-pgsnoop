@@ -1,10 +1,11 @@
 from typing import cast
 
+from django.contrib.postgres.fields import ArrayField
 from django.contrib.postgres.indexes import GinIndex
 from django.contrib.postgres.lookups import TrigramStrictWordSimilar, TrigramWordSimilar
 from django.contrib.postgres.search import SearchVectorField
 from django.db import models
-from django.db.models import Lookup
+from django.db.models import Lookup, Value
 from django.db.models.functions import Left, Lower, Now
 
 
@@ -23,6 +24,12 @@ class SearchDocument(models.Model):
     metadata = models.JSONField(default=dict)
     schema_version = models.PositiveIntegerField()
     revision = models.PositiveBigIntegerField(default=1)
+    # Namespaced keys of indexes that declare AccessKey fields, e.g. {"group:12"}. Search
+    # filters on them and confirms the final page against the live policy.
+    access_keys = ArrayField(
+        models.TextField(db_collation="C"),
+        db_default=Value([], output_field=ArrayField(models.TextField(db_collation="C"))),
+    )
 
     class Meta:
         constraints = [
@@ -36,6 +43,7 @@ class SearchDocument(models.Model):
             GinIndex(
                 fields=["searchable_text"], opclasses=["gin_trgm_ops"], name="pgsnoop_text_trgm"
             ),
+            GinIndex(fields=["access_keys"], name="pgsnoop_access_gin"),
         ]
 
 
