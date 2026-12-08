@@ -1,5 +1,5 @@
 # Runs on the mirror in saphybridcloud/cosmos-packages/django-pgsnoop. Pushing a tag v<version>
-# publishes the package to Artifactory.
+# publishes the package to Artifactory and to the GitLab Python registry of saphybridcloud.
 stages:
   - test
   - build
@@ -305,6 +305,17 @@ publish:
       --username "${ARTIFACTORY_PUBLISH_USER:-$ARTIFACTORY_PULL_USER}"
       --password "${ARTIFACTORY_PUBLISH_TOKEN:-$ARTIFACTORY_PULL_TOKEN}"
       dist/*
+    # Also into the group's GitLab Python registry, which the applications install from; its job
+    # token allowlist admits this project.
+    - echo "Publishing django-pgsnoop $VERSION to GitLab project $PYTHON_PACKAGE_REGISTRY_PROJECT"
+    - >-
+      uv publish
+      --publish-url "$CI_API_V4_URL/projects/$PYTHON_PACKAGE_REGISTRY_PROJECT/packages/pypi"
+      --username gitlab-ci-token
+      --password "$CI_JOB_TOKEN"
+      dist/*
+  variables:
+    PYTHON_PACKAGE_REGISTRY_PROJECT: "280955"
   rules:
     # Normal path: the pipeline of a version tag.
     - if: $CI_COMMIT_TAG
