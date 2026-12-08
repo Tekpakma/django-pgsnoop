@@ -2,8 +2,9 @@
 
 ## 1.0.0 (unreleased)
 
-Release candidate `1.0.0rc1` contains everything below except the entries marked rc2 or rc3;
-`1.0.0rc2` everything except the entries marked rc3; `1.0.0rc3` contains everything.
+Release candidate `1.0.0rc1` contains everything below except the entries marked rc2, rc3 or rc4;
+`1.0.0rc2` everything except the entries marked rc3 or rc4; `1.0.0rc3` everything except the
+entries marked rc4; `1.0.0rc4` contains everything.
 
 ### Upgrade notes
 
@@ -44,6 +45,27 @@ Release candidate `1.0.0rc1` contains everything below except the entries marked
 
 ### Changes
 
+- rc4: Statement cache: search keeps the compiled SQL of its tier statements in a per-process
+  LRU cache and binds each search's text, excluded results, access keys and policy parameters
+  to it, instead of building and compiling every statement from querysets again. A statement is
+  reused only where compiling it again would produce the same SQL and constants; the key
+  includes the compiled authorization SQL, the strategy and its configuration, limits and the
+  shape of excluded results. On the access-key benchmark, a member's miss spent 4.1 ms instead
+  of 12.4 ms in Python and took 10.6 ms instead of 19.7 ms in total; on the catalog benchmark a
+  miss went from 28.0 to 19.1 ms at p50. `PGSNOOP_STATEMENT_CACHE_SIZE` sets the number of
+  entries, 512 by default, and `0` disables the cache. The authorization predicate, the
+  verification of access-key results and hydration are still compiled for every search.
+- rc4: Custom strategies can opt in to the statement cache with `statement_cache_key(query)`;
+  without it their statements are compiled for every search as before.
+- rc4: `SearchStats.statement_cache_hits` and `statement_cache_misses`, and the span attributes
+  `pgsnoop.statement_cache.hits` and `pgsnoop.statement_cache.misses`.
+- rc4: Allowed and required access keys are each sent as one `text[]` parameter instead of one
+  parameter per key, so the SQL no longer depends on the number of keys and users with
+  different numbers of keys share cached and prepared statements.
+- rc4: `docs/performance.md` reports measurements of server-side prepared statements with
+  access keys and of round trips per search, and recommends when to use prepared statements.
+  The benchmarks accept `--statement-cache-size`; `tests/benchmark_access.py` also
+  `--server-side-binding` and `--prepare-threshold`, and `tests/benchmark.py` `--timeout-ms`.
 - rc3: Access keys: an index can declare `AccessKey` fields whose values, such as the group an
   object belongs to through several foreign key paths, are stored with each document, and
   return the keys a request may see from `access_keys(context)` (`None` for all, empty for

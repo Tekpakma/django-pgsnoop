@@ -11,6 +11,8 @@ PGDATABASE=pgsnoop PGUSER=postgres python -m django test tests --settings=tests.
 
 For the vector integration test, install the `vector` extra and make pgvector available to the test server, then set `PGSNOOP_TEST_VECTOR=1`. Set `PGSNOOP_TEST_UVLOOP=1` with `uvloop` installed to run every event loop in the suite on uvloop. The suite covers live permission revocation, unauthorized fuzzy and metadata results, ranking, query counts, bulk and raw SQL mutations, transaction rollbacks, concurrent writes, outbox recovery, and index maintenance.
 
+The test settings set `PGSNOOP_STATEMENT_CACHE_VERIFY = True`: every statement taken from the [statement cache](performance.md#statement-cache) is compiled again and compared, and a difference in SQL or parameters fails the test. `tests/test_statement_cache.py` also runs searches over many query shapes, users, strategies, filters, limits and randomized inputs with the cache disabled and twice with it enabled, synchronously, natively async and in threads, and requires identical statements and results.
+
 GitLab runs the suite on Python 3.11 with Django 5.2 and PostgreSQL 14, Python 3.12 with Django 6.0 and PostgreSQL 16, and Python 3.14 with Django 6.1 and PostgreSQL 18, plus pgvector and uvloop jobs on Python 3.13 with Django 6.1.
 
 In your own project's tests, set `PGSNOOP_ASYNC_MODE = "thread"` so that async search sees the test transaction, see [Async search](async.md#thread-mode-for-tests).
@@ -78,7 +80,11 @@ The benchmark uses two models, 32 owners, and explicit access grants. It measure
 ```sh
 python -m tests.benchmark_access --addresses 50000 --repeats 30
 python -m tests.benchmark_access --reuse --random-page-cost 1.1
+python -m tests.benchmark_access --reuse --statement-cache-size 0
+python -m tests.benchmark_access --reuse --server-side-binding --prepare-threshold 5
 ```
+
+Both benchmarks accept `--statement-cache-size`, `0` to compile every statement, and `tests.benchmark` accepts `--timeout-ms` for the search budget, 100 by default. With `--server-side-binding`, the access benchmark also reports how many executions of prepared statements used a generic plan.
 
 [Performance](performance.md#policies-that-join-many-tables) lists the results of a reference run.
 

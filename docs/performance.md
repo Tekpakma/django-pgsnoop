@@ -21,7 +21,12 @@ PGSNOOP_OPTIONS = {
 
 Use a dedicated alias connected to the same primary database and schema as the source and index. Read replicas can lag permission revocations. Querysets supplied in `filters` must use the chosen alias. Per-call `using=` and `options=SearchOptions(...)` override the defaults. Search settings are transaction-local and honor a shorter connection statement timeout. Outside a transaction, with Django’s default client-side parameter binding, each search statement carries its settings in the same message and runs as its own implicit transaction, so a selective search needs one round trip. Inside `atomic()` or with `server_side_binding`, search uses a transaction and restores the caller’s settings. Maintenance commands use `--database` to select the write connection.
 
-Server-side prepared statements let PostgreSQL reuse the parse and plan of repeated search statements, including the compiled policy SQL. Enable them on the search alias with `"OPTIONS": {"server_side_binding": True, "prepare_threshold": 5}`; native async search uses the same options. Each search then needs a transaction, so it costs one more round trip. On the loopback 120,000-document benchmark, selective searches and misses were 5–18% faster at p50, for example a miss went from 31.0 to 25.2 ms, and broad searches were unchanged. Identifier and title prefixes are matched as byte-order ranges, so a generic plan still uses their B-tree indexes. Forcing custom plans with `plan_cache_mode` removed the gain. Measure over your network before switching, because the extra round trip can outweigh the saved planning time. Behind PgBouncer in transaction pooling mode, prepared statements need PgBouncer 1.21 or later with `max_prepared_statements` set. With older poolers, keep the default client-side binding or set `"prepare_threshold": None`.
+Server-side prepared statements let PostgreSQL reuse the parse and plan of repeated search statements, including the compiled policy SQL. Enable them on the search alias with `"OPTIONS": {"server_side_binding": True, "prepare_threshold": 5}`; native async search uses the same options. Each search then runs in a transaction, and its start, settings and commit add three to four round trips to a search of about six statements. Identifier and title prefixes are matched as byte-order ranges, so a generic plan still uses their B-tree indexes. Forcing custom plans with `plan_cache_mode` removes the gain. Whether prepared statements pay off depends on how long planning takes compared with a round trip:
+
+- **Compiled policies.** Statements that embed policies joining several tables take 4–8 ms to plan. On the loopback 120,000-document benchmark, selective searches and misses were 5–18% faster at p50, for example a miss went from 31.0 to 25.2 ms, and broad searches were unchanged. On the access-key benchmark below, a member's miss through compiled policies went from 69.8 to 51.2 ms.
+- **Access keys.** Their statements take 0.3–0.8 ms to plan. PostgreSQL switches to generic plans for the exact identifier and title tiers and for the verification, which then took 0.24–0.41 ms instead of 0.74–1.52 ms per statement on loopback, and keeps custom plans for prefixes, full text and fuzzy matching, which saves only the parse. With the [statement cache](#statement-cache), a member's miss took 13.0 ms instead of 15.5 ms at p50 and a full-text search 18.5 ms instead of 19.7 ms. At a network round trip of 0.5–1 ms, the additional round trips cost about as much as the generic plans save.
+
+Keep client-side binding with access keys unless the database is on the same host or less than about 0.2 ms away, and measure over your network before switching. The SQL of a statement does not depend on the number of access keys, so users with different numbers of keys share prepared statements. psycopg keeps up to `prepared_max` (100 by default) prepared statements per connection; a search over many models and strategies can use more statement shapes than that. Behind PgBouncer in transaction pooling mode, prepared statements need PgBouncer 1.21 or later with `max_prepared_statements` set. With older poolers, keep the default client-side binding or set `"prepare_threshold": None`.
 
 All settings:
 
@@ -32,6 +37,34 @@ All settings:
 | `PGSNOOP_LOOKUP_TIMEOUT_MS` | `100` | Statement timeout of reference lookups, see [Lookup by reference](search.md#lookup-by-reference). |
 | `PGSNOOP_ASYNC_POOL` | `{"max_size": 10, "max_idle": 300}` | Per-event-loop connection pool, see [Connection pools](async.md#connection-pools). `min_size` is ignored; other keys raise `ImproperlyConfigured`. |
 | `PGSNOOP_ASYNC_MODE` | `"native"` | `"thread"` runs async search on Django's connection, see [Thread mode](async.md#thread-mode-for-tests). |
+| `PGSNOOP_STATEMENT_CACHE_SIZE` | `512` | Compiled search statements kept per process, see [Statement cache](#statement-cache). `0` compiles every statement. |
+
+## Statement cache
+
+Search builds every tier statement from Django querysets. Building and compiling one costs 1–3 ms of Python time, often more than PostgreSQL needs to run it. Search therefore keeps the compiled SQL of tier statements in a least-recently-used cache per process and reuses it when a later search needs a statement of the same shape, such as the next keystroke of the same user or a search by another user whose permissions have the same structure. Each search binds its own values to the cached SQL: the search text, the IDs of results that earlier tiers returned, the allowed and required access keys, and the parameters of compiled policies and filters.
+
+- **What decides reuse.** A cached statement is used only where compiling it again would produce the same SQL text and the same constant parameters. Its key contains the database alias, engine and binding mode; the SQL text of the compiled authorization predicate, which reflects the searched models, their policies or access keys, `filters=`, schema versions and outbox state, but not parameter values; the model priorities; the strategy with its configuration; the limits; how many results of which model earlier tiers excluded; and the SQL of the small-scope probe.
+- **What is cached.** The tier statements of the built-in strategies, for indexes with and without access keys, including the short-prefix and small-scope probes. Custom strategies can opt in, see [Strategies](search.md#statement-cache).
+- **What is not.** The authorization predicate is compiled for every search, because its SQL is part of the key, so policies and access keys are always read for the request. The verification of access-key results and hydration compile the live policy for every search. Strategies that do not opt in, such as `SemanticMatch`, whose embedding is converted before it becomes a parameter, are compiled every time, and so is a statement whose search text equals one of its constant parameters, for example a model label.
+- **Memory.** An entry holds the statement and its key, including the authorization SQL: a few kilobytes, tens of kilobytes with large compiled policies.
+- **Monitoring.** `SearchStats.statement_cache_hits` and `statement_cache_misses` count statements taken from the cache and statements compiled into it, see [Observability](observability.md).
+
+On the access-key benchmark below, with a loopback PostgreSQL 19 server, the median per search over 30 repetitions changed as follows; the database work is the same, and the statements are byte-for-byte identical:
+
+| Case | User | Python without cache | Python with cache | Total without cache | Total with cache |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Miss, access keys | member | 12.4 ms | 4.1 ms | 19.7 ms | 10.6 ms |
+| Miss, access keys | administrator | 10.9 ms | 2.8 ms | 17.3 ms | 8.6 ms |
+| Full text, access keys | member | 12.4 ms | 5.4 ms | 21.7 ms | 14.1 ms |
+| Two words, access keys | member | 13.7 ms | 6.1 ms | 30.6 ms | 22.3 ms |
+| Fuzzy, access keys | member | 13.4 ms | 5.3 ms | 27.7 ms | 19.3 ms |
+| Miss, compiled policies | member | 21.2 ms | 11.2 ms | 58.5 ms | 44.9 ms |
+
+On the 120,000-document catalog benchmark, the p50 of a miss went from 28.0 to 19.1 ms, of a full-text match from 23.3 to 15.4 ms and of a typo from 28.0 to 18.2 ms. The remaining Python time of a search builds the policies and the authorization predicate, verifies access-key results and converts rows.
+
+## Round trips
+
+Search runs one statement per tier that it needs, so a search that reaches fuzzy matching runs about six statements in sequence, each a round trip. On loopback a round trip took 0.12 ms, so they cost under 1 ms per search; at 0.5–1 ms they cost 3–7 ms. Keep the search database close to the application servers. Sending several tiers in one message would save up to three round trips for the exact and prefix tiers, but it runs lower tiers before the earlier ones have filled the page and complicates the time budget; the [technical README](https://github.com/Tekpakma/django-pgsnoop/blob/main/TECHNICAL.md#round-trips) explains why search keeps one statement per tier.
 
 ## Measured results
 

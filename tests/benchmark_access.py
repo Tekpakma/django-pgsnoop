@@ -119,13 +119,26 @@ class Recorder:
             self.statements.append((sql, params))
 
 
+def search_statements(statements):
+    """The search statements, without settings, savepoints and transaction control."""
+    return [
+        (sql, params)
+        for sql, params in statements
+        if "; " in sql
+        or (
+            sql.lstrip().startswith(("SELECT", "WITH"))
+            and not sql.startswith(("SELECT set_config(", "SELECT current_setting("))
+        )
+    ]
+
+
 def planning_ms(statements):
-    """Planning time of each search statement, without running it."""
+    """Planning time of each search statement as a custom plan, without running it."""
     from django.db import connection
 
     times = []
     with connection.cursor() as cursor:
-        for sql, params in statements:
+        for sql, params in search_statements(statements):
             if sql.startswith("SELECT set_config("):
                 settings_sql, _, query_sql = sql.partition("; ")
                 prefix = settings_sql + "; "
@@ -138,6 +151,18 @@ def planning_ms(statements):
             plan = json.loads(plan) if isinstance(plan, str) else plan
             times.append(plan[0]["Planning Time"])
     return times
+
+
+def prepared_plans():
+    """Generic and custom plans of this session's prepared statements so far."""
+    from django.db import connection
+
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT coalesce(sum(generic_plans), 0), coalesce(sum(custom_plans), 0) "
+            "FROM pg_prepared_statements"
+        )
+        return cursor.fetchone()
 
 
 def benchmark(repeats, members):
@@ -170,6 +195,7 @@ def benchmark(repeats, members):
             results = {}
             for path, registry in registries.items():
                 samples = defaultdict(list)
+                plans_before = prepared_plans()
                 for repeat in range(repeats + 1):
                     recorder = Recorder()
                     started = perf_counter()
@@ -183,6 +209,10 @@ def benchmark(repeats, members):
                     samples["total"].append(total * 1000)
                     samples["python"].append((total - recorder.database) * 1000)
                     samples["incomplete"].append(not response.complete)
+                generic, custom = (
+                    after - before
+                    for after, before in zip(prepared_plans(), plans_before, strict=True)
+                )
                 plans = planning_ms(recorder.statements)
                 results[path] = (
                     [(r.model, r.object_id) for r in response.results]
@@ -195,7 +225,9 @@ def benchmark(repeats, members):
                         "context": who,
                         "path": path,
                         "results": len(response.results),
-                        "statements": len(recorder.statements),
+                        "statements": len(search_statements(recorder.statements)),
+                        "executes": len(recorder.statements),
+                        "generic_plans": f"{generic}/{generic + custom}",
                         "planning_ms_per_statement": round(median(plans), 2),
                         "planning_ms_total": round(sum(plans), 2),
                         "python_ms_p50": round(median(samples["python"]), 2),
@@ -209,8 +241,9 @@ def benchmark(repeats, members):
             if None not in results.values() and results["compiled"] != results["keys"]:
                 raise RuntimeError(f"{name}/{who}: the paths returned different results.")
     header = (
-        "case", "context", "path", "results", "statements", "planning_ms_per_statement",
-        "planning_ms_total", "python_ms_p50", "total_ms_p50", "total_ms_p95", "incomplete",
+        "case", "context", "path", "results", "statements", "executes", "generic_plans",
+        "planning_ms_per_statement", "planning_ms_total", "python_ms_p50", "total_ms_p50",
+        "total_ms_p95", "incomplete",
     )  # fmt: skip
     print("| " + " | ".join(header) + " |")
     print("|" + "---|" * len(header))
@@ -255,10 +288,36 @@ def main():
     parser.add_argument(
         "--random-page-cost", type=float, help="Set random_page_cost for the searches."
     )
+    parser.add_argument(
+        "--server-side-binding",
+        action="store_true",
+        help="Bind parameters on the server; psycopg then prepares repeated statements.",
+    )
+    parser.add_argument(
+        "--prepare-threshold",
+        type=int,
+        help="psycopg's prepare_threshold with --server-side-binding; -1 never prepares.",
+    )
+    parser.add_argument(
+        "--statement-cache-size",
+        type=int,
+        default=512,
+        help="PGSNOOP_STATEMENT_CACHE_SIZE; 0 compiles every statement.",
+    )
     args = parser.parse_args()
     if args.addresses < 1000 or args.repeats < 2:
         parser.error("Use at least 1,000 addresses and two repetitions.")
     django.setup()
+    from django.conf import settings
+
+    settings.PGSNOOP_STATEMENT_CACHE_SIZE = args.statement_cache_size
+    settings.PGSNOOP_STATEMENT_CACHE_VERIFY = False
+    if args.server_side_binding:
+        options = settings.DATABASES["default"].setdefault("OPTIONS", {})
+        options["server_side_binding"] = True
+        if args.prepare_threshold is not None:
+            threshold = None if args.prepare_threshold < 0 else args.prepare_threshold
+            options["prepare_threshold"] = threshold
     if not args.reuse:
         load(args.groups, args.addresses)
     if args.random_page_cost is not None:

@@ -139,7 +139,7 @@ def database_work_delta(before, after, completed):
     }
 
 
-def benchmark(repeats, plan_dir):
+def benchmark(repeats, plan_dir, timeout_ms=100):
     from unittest.mock import patch
 
     from django.db.models import Exists, OuterRef, Q
@@ -148,7 +148,7 @@ def benchmark(repeats, plan_dir):
     from tests.catalog.models import Contract, Customer, Permission
 
     context = SearchContext(attributes={"principal": 7})
-    opts = SearchOptions(timeout_ms=100, jit=False)
+    opts = SearchOptions(timeout_ms=timeout_ms, jit=False)
     cases = {
         "identifier": ("CP-REFERENCE", 1, Tier.IDENTIFIER),
         "identifier_prefix": ("CP-00003", 5, Tier.IDENTIFIER_PREFIX),
@@ -225,13 +225,24 @@ def main():
     parser.add_argument("--repeats", type=int, default=50)
     parser.add_argument("--reuse", action="store_true")
     parser.add_argument("--plans", type=Path)
+    parser.add_argument("--timeout-ms", type=int, default=100)
+    parser.add_argument(
+        "--statement-cache-size",
+        type=int,
+        default=512,
+        help="PGSNOOP_STATEMENT_CACHE_SIZE; 0 compiles every statement.",
+    )
     args = parser.parse_args()
     if args.rows < 10_000 or args.repeats < 2:
         parser.error("Use at least 10,000 rows and two repetitions.")
     django.setup()
+    from django.conf import settings
+
+    settings.PGSNOOP_STATEMENT_CACHE_SIZE = args.statement_cache_size
+    settings.PGSNOOP_STATEMENT_CACHE_VERIFY = False
     if not args.reuse:
         workload(args.rows)
-    benchmark(args.repeats, args.plans)
+    benchmark(args.repeats, args.plans, args.timeout_ms)
 
 
 if __name__ == "__main__":
