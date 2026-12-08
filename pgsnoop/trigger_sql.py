@@ -248,19 +248,39 @@ def _changed_keys(key, columns, outputs):
     """Select outputs from updated rows whose key disappeared or whose columns changed.
 
     With columns=None any change to the row counts, compared by its text representation.
+    Each output is a tuple of expressions over ``{row}_row``.
+
+    PL/pgSQL keeps the plan of a statement from its first call, which usually sees a
+    single-row transition table, so a join of old and new rows would stay a nested loop and
+    turn a bulk update quadratic. Old and new rows are compared within a window per key
+    instead, which costs at most a sort whatever plan was cached.
     """
     if columns is None:
-        changed = "old_row::text IS DISTINCT FROM new_row::text"
+        text = "{row}_row::text"
+    elif columns:
+        text = f"ROW({_text('{row}_row', columns)})::text"
     else:
-        changed = f"({_text('old_row', columns)}) IS DISTINCT FROM ({_text('new_row', columns)})"
+        text = "NULL::text"
     key = quote(key)
-    return [
-        f"SELECT {output.replace('{row}', this)} FROM {this}_rows {this}_row "
-        f"LEFT JOIN {other}_rows {other}_row ON {other}_row.{key} = {this}_row.{key} "
-        f"WHERE {other}_row.{key} IS NULL" + (f" OR {changed}" if columns != [] else "")
-        for this, other in (("new", "old"), ("old", "new"))
-        for output in outputs
-    ]
+    selects = []
+    for output in outputs:
+        names = [f"pgsnoop_output_{number}" for number in range(len(output))]
+        sides = " UNION ALL ".join(
+            f"SELECT {', '.join(expression.replace('{row}', side) for expression in output)}, "
+            f"{side}_row.{key}, {text.replace('{row}', side)} FROM {side}_rows {side}_row"
+            for side in ("new", "old")
+        )
+        selects.append(
+            f"SELECT {', '.join(names)} FROM ("
+            f"SELECT {', '.join(names)}, count(*) OVER pgsnoop_key AS pgsnoop_rows, "
+            f'min(pgsnoop_text COLLATE "C") OVER pgsnoop_key AS pgsnoop_first, '
+            f'max(pgsnoop_text COLLATE "C") OVER pgsnoop_key AS pgsnoop_last '
+            f"FROM ({sides}) AS sides({', '.join(names)}, pgsnoop_key, pgsnoop_text) "
+            f"WINDOW pgsnoop_key AS (PARTITION BY pgsnoop_key)"
+            f") AS compared WHERE pgsnoop_rows = 1"
+            + (" OR pgsnoop_first IS DISTINCT FROM pgsnoop_last" if columns != [] else "")
+        )
+    return selects
 
 
 def _root_columns(spec):
@@ -324,7 +344,7 @@ def _events(spec, root, related):
                 dirty = _changed_keys(
                     spec.model._meta.pk.column,
                     [c for c in _root_columns(spec) if c != spec.model._meta.pk.column],
-                    [f"{{row}}_row.{root_pk}::text"],
+                    [(f"{{row}}_row.{root_pk}::text",)],
                 )
             elif event == "update":
                 for path in paths:
@@ -334,7 +354,7 @@ def _events(spec, root, related):
                     column, target = quote(reference.column), quote(reference.target_field.column)
                     keys = " UNION ALL ".join(
                         _changed_keys(
-                            related_pk, _path_columns(spec, path), [f"{{row}}_row.{target}"]
+                            related_pk, _path_columns(spec, path), [(f"{{row}}_row.{target}",)]
                         )
                     )
                     dirty.append(
@@ -378,12 +398,14 @@ def _outbox_events(spec, root, related):
             for path in paths:
                 reference = spec.relations[path]
                 target = quote(reference.target_field.column)
-                key = f"{literal(path)}, {{row}}_row.{target}::text"
                 if event == "delete":
-                    keys.append(f"SELECT {key.replace('{row}', 'old')} FROM old_rows old_row")
+                    keys.append(
+                        f"SELECT {literal(path)}, old_row.{target}::text FROM old_rows old_row"
+                    )
                 else:
                     # A Python renderer may read any column of a related row.
-                    keys += _changed_keys(reference.related_model._meta.pk.column, None, [key])
+                    output = (literal(path), f"{{row}}_row.{target}::text")
+                    keys += _changed_keys(reference.related_model._meta.pk.column, None, [output])
             yield event, rows, number, source, related_sql(label, _union(keys)).rstrip() + ";"
 
 

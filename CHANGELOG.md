@@ -2,12 +2,17 @@
 
 ## 1.0.0 (unreleased)
 
-Release candidate `1.0.0rc1` contains everything below except the entries marked rc2, rc3 or rc4;
-`1.0.0rc2` everything except the entries marked rc3 or rc4; `1.0.0rc3` everything except the
-entries marked rc4; `1.0.0rc4` contains everything.
+Release candidate `1.0.0rc1` contains everything below except the entries marked rc2, rc3, rc4
+or rc5; `1.0.0rc2` everything except the entries marked rc3, rc4 or rc5; `1.0.0rc3` everything
+except the entries marked rc4 or rc5; `1.0.0rc4` everything except the entries marked rc5;
+`1.0.0rc5` contains everything.
 
 ### Upgrade notes
 
+- rc5: **Regenerate the trigger migrations** with `pgsnoop_makemigrations` and apply them. The
+  update triggers of indexes with dependencies, and of trigger-mode indexes, compare old and new
+  rows differently; see Changes. Applying the migration replaces the trigger functions in place
+  and needs no rebuild.
 - rc3: Migration `pgsnoop.0004_access_keys` adds the `access_keys` column with a constant default,
   which rewrites no rows. `pgsnoop.0005_access_keys_index` builds its GIN index with
   `CREATE INDEX CONCURRENTLY`, so writes to the document table continue during the build; it
@@ -45,6 +50,12 @@ entries marked rc4; `1.0.0rc4` contains everything.
 
 ### Changes
 
+- rc5: Bulk updates no longer slow down quadratically once a connection has run single-row
+  writes. PL/pgSQL keeps the plan each trigger statement got on its first call, usually with a
+  one-row transition table, and the update triggers joined old and new rows to find changed
+  rows, so a later bulk update reused a nested loop over both. On a copy of a production
+  inventory, renaming 1,000 rows took 3.7 s instead of 0.13 s. The triggers now compare old and
+  new rows in a window per key, which costs at most a sort whatever plan is cached.
 - rc4: Statement cache: search keeps the compiled SQL of its tier statements in a per-process
   LRU cache and binds each search's text, excluded results, access keys and policy parameters
   to it, instead of building and compiling every statement from querysets again. A statement is

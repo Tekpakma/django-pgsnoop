@@ -9,13 +9,15 @@ from uuid import uuid4
 
 from django.core.management import call_command
 from django.db import connection, connections, transaction
+from django.db.models import F, Value
+from django.db.models.functions import Concat
 from django.test import TransactionTestCase, override_settings, tag
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
 from pgsnoop import SearchOptions, Tier, search
 from pgsnoop.maintenance import _pages
-from pgsnoop.models import OutboxEvent, SearchDocument, SearchKeyword
+from pgsnoop.models import OutboxEvent, RelatedEvent, SearchDocument, SearchKeyword
 from pgsnoop.outbox import BatchResult, enqueue, process_batch
 from pgsnoop.strategies import DEFAULT_STRATEGIES, IdentifierMatch
 from pgsnoop.trigger_sql import names
@@ -64,6 +66,41 @@ class SynchronizationTests(TransactionTestCase):
         self.assertEqual(find("Raw change")[0].object_id, str(customers[0].pk))
         self.assertFalse(SearchKeyword.objects.filter(value="id-1").exists())
         self.assertEqual(SearchDocument.objects.count(), 29)
+
+    def test_bulk_updates_stay_linear_after_single_row_trigger_plans(self):
+        countries = Country.objects.bulk_create([Country(name=f"Land {n}") for n in range(3000)])
+        customer = Customer.objects.create(
+            name="Linked", owner=1, business_id="LIN-1", country=countries[-1]
+        )
+        Article.objects.create(name="Linked", owner=1, body="text", country=countries[-1])
+        OutboxEvent.objects.all().delete()
+
+        def rename(suffix, **lookup):
+            started = monotonic()
+            Country.objects.filter(**lookup).update(name=Concat("name", Value(suffix)))
+            return monotonic() - started
+
+        # PL/pgSQL keeps each statement's plan from its first call, as long-lived application
+        # connections do after many single-row writes.
+        for _ in range(6):
+            rename("-", pk=countries[0].pk)
+        RelatedEvent.objects.all().delete()
+        warm = rename("a")
+        self.assertEqual(
+            RelatedEvent.objects.filter(content_type="catalog.article", relation="country").count(),
+            3000,
+        )
+        self.assertEqual(
+            SearchDocument.objects.get(object_id=customer.pk).metadata["country_name"], "Land 2999a"
+        )
+        RelatedEvent.objects.all().delete()
+        Country.objects.update(name=F("name"))
+        self.assertFalse(RelatedEvent.objects.exists())
+
+        with connection.cursor() as cursor:
+            cursor.execute("DISCARD PLANS")
+        fresh = rename("b")
+        self.assertLess(warm, fresh * 4 + 0.5)
 
     def test_updates_outside_the_projection_leave_documents_and_keywords_alone(self):
         customer = Customer.objects.create(
