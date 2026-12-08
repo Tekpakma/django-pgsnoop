@@ -258,6 +258,36 @@ class AccessKeySearchTests(TestCase):
             [str(self.objects["a1"].pk), str(self.objects["a3"].pk)],
         )
 
+    def test_keys_never_grant_what_the_policy_denies(self):
+        g1 = self.objects["g1"].pk
+        policies = {
+            "nothing": lambda queryset, context: queryset.filter(pk__in=[]),
+            "sliced": lambda queryset, context: queryset.filter(server__isnull=False).order_by(
+                "pk"
+            )[:1],
+            "locking": lambda queryset, context: queryset.filter(
+                server__isnull=False
+            ).select_for_update(),
+        }
+        expected = {
+            "nothing": set(),
+            "sliced": {(Address, str(self.objects["a1"].pk))},
+            "locking": {
+                (Address, str(self.objects["a1"].pk)),
+                (Address, str(self.objects["a3"].pk)),
+            },
+        }
+        for name, policy in policies.items():
+            with (
+                self.subTest(policy=name),
+                patch.object(AddressIndex, "scope_queryset", side_effect=policy),
+            ):
+                response = search.search_response(
+                    query="edge", context=context([g1]), models=[Address]
+                )
+                self.assertEqual(found(response.results), expected[name])
+                self.assertTrue(response.complete)
+
     def test_invalid_allowed_keys_are_rejected(self):
         for value in ("group:1", [1]):
             with (

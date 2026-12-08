@@ -39,4 +39,25 @@ On PostgreSQL 15.2 and Django 5.2.19, a warm local run over 120,003 documents me
 
 A separate 20,000-embedding run used HNSW for the authorized semantic shortlist.
 
+## Policies that join many tables
+
+Search embeds the compiled policy of every requested model in each tier statement. With many models whose policies follow several foreign keys, compiling the policies in Python and planning each statement in PostgreSQL dominate the search, independently of the amount of data. [Access keys](authorization.md#access-keys) replace those policies in the tier statements with one comparison on an indexed column and check only the final page against the live policies.
+
+`tests/benchmark_access.py` loads 71,500 documents of six models that reach a group through one to four foreign keys, one of them through two alternative paths, and searches as a member of five of 200 groups and as an administrator, with the default 100 ms budget. On a loopback PostgreSQL 19 server, median per search over 30 repetitions:
+
+| Case | User | Planning per statement | Python | Total | Incomplete |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Full text, compiled policies | member | 4.8 ms | 24.3 ms | 123.7 ms | 20 / 30 |
+| Full text, access keys | member | 0.5 ms | 16.6 ms | 29.9 ms | 0 / 30 |
+| Two words, compiled policies | member | 5.7 ms | 26.4 ms | 122.5 ms | 30 / 30 |
+| Two words, access keys | member | 0.7 ms | 18.5 ms | 40.7 ms | 0 / 30 |
+| Miss, compiled policies | member | 5.9 ms | 29.5 ms | 82.9 ms | 0 / 30 |
+| Miss, access keys | member | 0.7 ms | 18.7 ms | 29.7 ms | 0 / 30 |
+| Miss, compiled policies | administrator | 1.3 ms | 24.4 ms | 40.4 ms | 0 / 30 |
+| Miss, access keys | administrator | 0.5 ms | 17.5 ms | 27.4 ms | 0 / 30 |
+
+Compiling the authorization predicate of the six models took 10.2 ms with policies and 1.8 ms with keys; the remaining Python time builds the tier statements and is the same on both paths. The keys path runs one more statement, the verification, which took 0.15 ms to plan and 0.05 ms to run.
+
+For a user who may see everything, the key predicate is nearly always true. With PostgreSQL's default `random_page_cost = 4`, a broad identifier prefix then switched from index lookups to a sequential scan of the document table and took 86 ms instead of 38 ms; with `random_page_cost = 1.1`, usual for SSDs and cached data, it took 27 ms instead of 41 ms. Check the plans of broad prefixes for unrestricted users when you introduce keys.
+
 The [technical README](https://github.com/Tekpakma/django-pgsnoop/blob/main/TECHNICAL.md#performance-and-release-verification) reports the command-palette, Wagtail and session-tuning measurements. [Testing](testing.md#benchmark) shows how to run the benchmarks.

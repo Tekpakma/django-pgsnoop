@@ -2,7 +2,7 @@
 
 Unified search for Django models, pages, and actions using PostgreSQL. Search applies live Django queryset permissions before ranking and limiting results. Index updates run in the source transaction or are captured in a PostgreSQL outbox for Python processing.
 
-- **Authorization before ranking.** Each index's policy is a Django queryset, compiled into the search SQL, so limits and scores only see what the user may see. Access changes take effect on the next search.
+- **Authorization before ranking.** Each index's policy is a Django queryset, compiled into the search SQL, so limits and scores only see what the user may see. Access changes take effect on the next search. Indexes whose policies join many tables can store access keys instead, so search filters on one indexed column and confirms the final page against the live policy.
 - **One ranked list across models.** Exact and prefix identifiers, titles, weighted full text and trigram typo matching, in strict tiers, plus page, action and AI providers.
 - **Consistent index.** PostgreSQL statement triggers capture every write, including bulk writes and raw SQL. They either update the index in the same transaction, or queue the change in a PostgreSQL outbox that a worker renders after commit, so writes do no indexing work.
 - **Bounded latency.** A database time budget per search, with a completion flag when the budget runs out.
@@ -79,7 +79,7 @@ To try a command palette on 150,000 generated records, run `./demo/run.sh` from 
 The full documentation with the API reference is published at <https://tekpakma.github.io/django-pgsnoop/>. The pages:
 
 - [Getting started](docs/getting-started.md)
-- [Authorization](docs/authorization.md): policies, managers, what the index may contain
+- [Authorization](docs/authorization.md): policies, managers, access keys, what the index may contain
 - [Indexing](docs/indexing.md): fields, dependencies, stored fields, SQL triggers, Python outbox
 - [Search](docs/search.md): arguments, completion status, lookup by reference, ranking tiers, strategies, options
 - [Providers and semantic search](docs/providers.md)

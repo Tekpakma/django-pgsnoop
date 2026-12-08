@@ -258,16 +258,21 @@ def authorized_documents(documents, scopes, filters, access=None):
     for the policy; search confirms those results with `verification_statement()`."""
     access = access or {}
     predicate = Q(pk__in=[])
+    # Keyed models with the same keys share one branch, so that a search over many of them
+    # stays a short predicate that PostgreSQL evaluates cheaply on every candidate.
+    keyed: dict[tuple, list[str]] = {}
     for model, (index, scope) in scopes.items():
         label = model._meta.label_lower
         pk = model._meta.pk
+        outbox = index.synchronization == "outbox"
+        if model in access and model not in filters:
+            any_of, all_of = access[model]
+            shape = (index.schema_version, any_of, all_of, outbox)
+            keyed.setdefault(shape, []).append(label)
+            continue
         branch = Q(content_type=label, schema_version=index.schema_version)
         if model in access:
-            any_of, all_of = access[model]
-            if any_of is not None:
-                branch &= Q(access_keys__overlap=sorted(any_of))
-            if all_of:
-                branch &= Q(access_keys__contains=sorted(all_of))
+            branch &= _key_filter(*access[model])
         # CASE protects integer and UUID casts across models in the same SQL statement.
         # Preserve the policy's chosen rows when adding a PK filter would change its semantics.
         elif _needs_membership(scope.query):
@@ -285,13 +290,32 @@ def authorized_documents(documents, scopes, filters, access=None):
         if model in filters:
             source_pk = Case(When(content_type=label, then=Cast("object_id", pk)), output_field=pk)
             branch &= Q(In(source_pk, queryset_keys(filters[model])))
-        if index.synchronization == "outbox":
-            pending = OutboxEvent.objects.using(documents.db).filter(
-                content_type=label, object_id=OuterRef("object_id")
-            )
-            branch &= Q(~Exists(pending))
+        if outbox:
+            branch &= _not_pending(documents, label)
+        predicate |= branch
+    for (schema_version, any_of, all_of, outbox), labels in keyed.items():
+        branch = Q(content_type__in=labels, schema_version=schema_version)
+        branch &= _key_filter(any_of, all_of)
+        if outbox:
+            branch &= _not_pending(documents, OuterRef("content_type"))
         predicate |= branch
     return documents.filter(predicate)
+
+
+def _key_filter(any_of, all_of):
+    keys = Q()
+    if any_of is not None:
+        keys &= Q(access_keys__overlap=sorted(any_of))
+    if all_of:
+        keys &= Q(access_keys__contains=sorted(all_of))
+    return keys
+
+
+def _not_pending(documents, label):
+    pending = OutboxEvent.objects.using(documents.db).filter(
+        content_type=label, object_id=OuterRef("object_id")
+    )
+    return Q(~Exists(pending))
 
 
 def verification_statement(scopes, wanted, using):

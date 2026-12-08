@@ -1,5 +1,36 @@
 # Changelog
 
+## 1.1.0 (unreleased)
+
+### Upgrade notes
+
+- Migration `pgsnoop.0004_access_keys` adds the `access_keys` column with a constant default,
+  which rewrites no rows. `pgsnoop.0005_access_keys_index` builds its GIN index with
+  `CREATE INDEX CONCURRENTLY`, so writes to the document table continue during the build; it
+  runs outside a transaction. If the build fails, drop the invalid `pgsnoop_access_gin` index
+  and migrate again.
+- The generated trigger SQL of indexes without access keys is unchanged, so their trigger
+  migrations need no regeneration. Outbox workers now write the column for every document;
+  deploy them together with the migration.
+
+### Changes
+
+- Access keys: an index can declare `AccessKey` fields whose values, such as the group an
+  object belongs to through several foreign key paths, are stored with each document, and
+  return the keys a request may see from `access_keys(context)` (`None` for all, empty for
+  none) and keys it must all carry from `required_access_keys(context)`. Search then filters
+  these indexes with one array comparison on a GIN index instead of embedding their compiled
+  policies in every tier statement, and confirms the final page against the live
+  `scope_queryset()` in one statement before returning it. Denied results are dropped and
+  replaced by spare rows; a full page that becomes shorter is marked incomplete. Keys are kept
+  current by trigger SQL in the writing transaction and by outbox workers when they render.
+  On a 71,500-document inventory with six such models, a member's full-text search planned
+  each statement in 0.5 ms instead of 4.8 ms and finished in 30 ms instead of 124 ms, which
+  mostly exceeded the 100 ms budget before.
+- `SearchStats.denied` and the span attribute `pgsnoop.denied` count results the verification
+  dropped.
+- `tests/benchmark_access.py` compares compiled policies with access keys.
+
 ## 1.0.0 (unreleased)
 
 Release candidate `1.0.0rc1` contains everything below except the entries marked rc2;

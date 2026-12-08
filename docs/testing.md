@@ -73,6 +73,15 @@ The benchmark uses two models, 32 owners, and explicit access grants. It measure
 
 [Performance](performance.md#measured-results) lists the results of a reference run.
 
+`tests.benchmark_access` compares compiled policies with [access keys](authorization.md#access-keys) on its own inventory of six models that reach a group through up to four foreign keys. In an empty, migrated database it loads about 71,500 documents and reports, per case, user and path, the statements, their planning time from `EXPLAIN (SUMMARY)`, the Python time outside the statements, the latency and the incomplete responses:
+
+```sh
+python -m tests.benchmark_access --addresses 50000 --repeats 30
+python -m tests.benchmark_access --reuse --random-page-cost 1.1
+```
+
+[Performance](performance.md#policies-that-join-many-tables) lists the results of a reference run.
+
 ## English relevance and concurrent load
 
 The relevance benchmark grades 55 English queries against a small curated catalog, then runs the same queries and three broad search cases concurrently against the synthetic load dataset. Each run checks exact-ID ranking and verifies every returned document against the user's live policy. Positive cases contribute nDCG@10, MRR@10 and Recall@10. Negative cases are checked for unexpected results.

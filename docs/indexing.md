@@ -11,6 +11,7 @@ A `SearchIndex` subclass registered with `@search.register(Model)` in an app's `
 | `TextField(source, boost=1)` | | A searched text field. `boost` is an integer from 1 to 10. |
 | `KeywordField(source, boost=1)` | | An identifier with its own exact and prefix matching score. |
 | `StoredField(source)` | | A value returned in `metadata`, not searched. |
+| `AccessKey(*sources, namespace=None)` | | Keys stored with the document that search authorizes with, see [Access keys](authorization.md#access-keys). |
 | `synchronization` | `"trigger"` | `"trigger"` for SQL projection or `"outbox"` for Python rendering. |
 | `dependencies` | `()` | Forward foreign key paths the projection reads. |
 | `schema_version` | `1` | Bump it when the projection changes, see [Operations](operations.md#changing-an-index). |
@@ -47,7 +48,7 @@ A `StoredField` is not searched. Its value is returned in each result’s `metad
 | Locks with `dependencies` | One exclusive advisory lock for all writes to participating tables, held until commit | None |
 | Writer isolation level | READ COMMITTED for related writes | Any |
 
-Trigger mode blocks writes: a write renders documents before it returns, and with dependencies every write to a participating table waits for every other one until it commits. Renaming a country that 10,000 customers reference re-renders 10,000 documents inside the `UPDATE`. Outbox mode does no indexing work in the write and takes no lock for it: a write only upserts or appends queue rows, and the index lags instead. Authorization is evaluated on live data at query time in both modes, so a lagging index never shows an object to a user who may not see it. It can show an object's previous field values until the worker catches up. [Background indexing](background-indexing.md#trigger-mode-and-outbox-mode) covers the guarantees and how to choose.
+Trigger mode blocks writes: a write renders documents before it returns, and with dependencies every write to a participating table waits for every other one until it commits. Renaming a country that 10,000 customers reference re-renders 10,000 documents inside the `UPDATE`. Outbox mode does no indexing work in the write and takes no lock for it: a write only upserts or appends queue rows, and the index lags instead. Authorization is evaluated on live data at query time in both modes, so a lagging index never shows an object to a user who may not see it. It can show an object's previous field values until the worker catches up. With [access keys](authorization.md#access-keys), lagging keys can also hide an object that moved into a user's scope until it is rendered again, but never show one the user may not see. [Background indexing](background-indexing.md#trigger-mode-and-outbox-mode) covers the guarantees and how to choose.
 
 ## SQL triggers
 

@@ -5,3 +5,5 @@
 ::: pgsnoop.KeywordField
 
 ::: pgsnoop.StoredField
+
+::: pgsnoop.AccessKey

@@ -41,7 +41,9 @@ class SearchIndex(Generic[ModelT]):
     `synchronization` is `"trigger"` (SQL triggers, the default) or `"outbox"` (Python
     rendering by workers). `dependencies` lists forward foreign key paths the fields read.
     Bump `schema_version` when indexed fields change. `priority` breaks ties between
-    models; `group` names the result group (the model label by default).
+    models; `group` names the result group (the model label by default). `AccessKey`
+    attributes and `access_keys()` let search authorize with stored keys instead of the
+    compiled policy; results are still confirmed with `scope_queryset()`.
     """
 
     synchronization: ClassVar[Literal["trigger", "outbox"]] = "trigger"
