@@ -66,6 +66,21 @@ On the 120,000-document catalog benchmark, the p50 of a miss went from 28.0 to 1
 
 Search runs one statement per tier that it needs, so a search that reaches fuzzy matching runs about six statements in sequence, each a round trip. On loopback a round trip took 0.12 ms, so they cost under 1 ms per search; at 0.5–1 ms they cost 3–7 ms. Keep the search database close to the application servers. Sending several tiers in one message would save up to three round trips for the exact and prefix tiers, but it runs lower tiers before the earlier ones have filled the page and complicates the time budget; the [technical README](https://github.com/Tekpakma/django-pgsnoop/blob/main/TECHNICAL.md#round-trips) explains why search keeps one statement per tier.
 
+## Background indexing
+
+An [outbox worker](background-indexing.md) reads each leased batch with one query per model and publishes the rendered documents in groups of up to 100: per group one transaction, one statement per index that writes the documents and their keywords, and one that acknowledges the events. The cost per document is therefore mostly `render()` itself, building model instances and maintaining the document table's indexes, not round trips. Values that `render()` reads outside the `select_related()` paths of `dependencies`, such as reverse relations, still cost a query per object; declare forward paths as dependencies where you can.
+
+`tests/benchmark_worker.py` on a loopback PostgreSQL 19 server on Windows, 3,000 virtual addresses, whose access key is three foreign keys away, and 3,000 articles with a Python renderer, at the default batch size of 100:
+
+| Case | rc4 | rc5 |
+| --- | ---: | ---: |
+| Drain 6,000 inserted objects | 144/s | 1,840/s |
+| Drain 3,000 objects after their group changed | 146/s | 1,717/s |
+| `pgsnoop_rebuild`, documents unchanged | 148/s | 2,467/s |
+| `pgsnoop_rebuild`, every document changed | 143/s | 2,261/s |
+
+Documents per second. rc4 ran four statements and one transaction per document; rc5 ran 0.05 statements and 0.01 transactions per document. A batch size of 1,000 added 5–25%. On a copy of a production inventory, rc4 rendered 55–70 documents per second, and `pgsnoop_rebuild` of 46,000 documents took 634 s.
+
 ## Measured results
 
 On PostgreSQL 15.2 and Django 5.2.19, a warm local run over 120,003 documents measured 3.8–15.7 ms p95 for selective queries and misses, and 40.8 ms for broad full-text search. The plans used the keyword and title B-trees and the full-text and trigram GIN indexes. The broad term matched about 54,000 documents before authorization and ranking. These figures come from one client and one permission scope with JIT disabled. Measure with your data, policies, and traffic before setting a production latency target.

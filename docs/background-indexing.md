@@ -57,7 +57,9 @@ Run as many workers as the rendering load needs, on one host or many. Each batch
 
 ### Leases and acknowledgement
 
-A worker leases a batch in one short statement and makes those events due again 60 seconds later, in case the worker dies. It then renders each object without holding a lock on the event, and publishes the document in a short transaction that removes the event only if its revision is unchanged. A write during the render makes a new revision that is due at once, and the outdated render is discarded. Writes never wait for a render.
+A worker leases a batch in one short statement and makes those events due again 60 seconds later, in case the worker dies. It then reads the batch's objects with one query per model, renders each object without holding a lock on the event, and publishes the rendered documents together in a short transaction, up to 100 at a time and at the latest after a second of rendering. The transaction removes each event only if its revision is unchanged, and commits only the documents whose events it removed. A write during the render makes a new revision that is due at once, and the outdated render is discarded. Writes never wait for a render.
+
+The query that reads a batch is the one rendering has always used: the model's base manager, with `select_related()` over the index's `dependencies`, filtered to the batch's primary keys. An object it does not return was deleted, and its document is removed. Values that `render()` reads beyond those paths, such as reverse relations, still cost a query per object.
 
 ### Graceful shutdown
 
@@ -219,7 +221,7 @@ python manage.py pgsnoop_inspect --max-lag 300 > /dev/null || notify-on-call "se
 
 ## Failures
 
-- **Renderer errors.** An exception in `render()` or while writing the document is logged with its traceback at `WARNING` on the `pgsnoop` logger, together with the model and object ID. The event keeps the exception type and is retried after 2, 4, 8 seconds and so on, up to an hour between attempts. The object's document stays out of search until a render succeeds.
+- **Renderer errors.** An exception in `render()` or while writing the document is logged with its traceback at `WARNING` on the `pgsnoop` logger, together with the model and object ID. The event keeps the exception type and is retried after 2, 4, 8 seconds and so on, up to an hour between attempts. The object's document stays out of search until a render succeeds. Other documents of the batch are not held back: when writing a group of documents fails, the worker writes each of them on its own, so only the failing ones are retried.
 - **Events that keep failing.** Fix the renderer or the data and deploy. The next attempt follows the backoff. A new write to the object, or `pgsnoop.outbox.enqueue(Model, [object_id])`, makes it due at once.
 - **Reconciliation as a safety net.** `pgsnoop_reconcile` queues objects whose document is missing or obsolete and removes orphaned documents. Run it after imports that bypass triggers, such as `TRUNCATE` or a load with triggers disabled, and on a schedule if you want a periodic check.
 - **Upgrades.** Apply pgsnoop's migrations and the regenerated trigger migrations, and deploy the new worker together with them. When a release changes how events are processed, the changelog's upgrade notes say so. When you change a renderer incompatibly, bump `schema_version`, stop the old workers during the rollout, and run `pgsnoop_rebuild`, see [Operations](operations.md#changing-an-index).

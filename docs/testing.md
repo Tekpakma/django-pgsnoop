@@ -86,6 +86,14 @@ python -m tests.benchmark_access --reuse --server-side-binding --prepare-thresho
 
 Both benchmarks accept `--statement-cache-size`, `0` to compile every statement, and `tests.benchmark` accepts `--timeout-ms` for the search budget, 100 by default. With `--server-side-binding`, the access benchmark also reports how many executions of prepared statements used a generic plan.
 
+`tests.benchmark_worker` measures the [outbox worker](background-indexing.md). In an empty, migrated database it loads `--objects` virtual addresses, which reach their group through three foreign keys and store it as an access key, and as many articles with a Python renderer. It reports documents per second, and statements and transactions per document, for draining the inserts, for a fan-out that moves every network to another group, and for `pgsnoop_rebuild` with unchanged and with changed documents:
+
+```sh
+python -m tests.benchmark_worker --objects 10000 --batch-size 100
+```
+
+[Performance](performance.md#background-indexing) lists the results of a reference run.
+
 [Performance](performance.md#policies-that-join-many-tables) lists the results of a reference run.
 
 ## English relevance and concurrent load

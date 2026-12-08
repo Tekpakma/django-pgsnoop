@@ -56,6 +56,20 @@ except the entries marked rc4 or rc5; `1.0.0rc4` everything except the entries m
   rows, so a later bulk update reused a nested loop over both. On a copy of a production
   inventory, renaming 1,000 rows took 3.7 s instead of 0.13 s. The triggers now compare old and
   new rows in a window per key, which costs at most a sort whatever plan is cached.
+- rc5: Outbox workers and `pgsnoop_rebuild` index more than ten times as many documents per
+  second. A worker reads each leased batch with one query per model, through the same base
+  manager and `select_related()` paths as before, instead of one query per event, and publishes
+  rendered documents in groups of up to 100, or after at most a second of rendering: one
+  statement per index writes the documents and the difference to their keywords, and one
+  acknowledges the events, in one transaction. Before, each document took about seven round
+  trips. Revisions, leases and acknowledgement work as before: a document is committed only
+  together with its event's acknowledgement, and an event that a newer write replaced or a
+  writer holds is left out of the group. If writing a group fails, each of its documents is
+  written on its own, so only the failing ones back off and are retried. On the worker
+  benchmark, draining went from 144 to 1,840 and `pgsnoop_rebuild` from 143 to 2,261 documents
+  per second.
+- rc5: `tests/benchmark_worker.py` measures outbox draining and `pgsnoop_rebuild` in documents
+  per second, statements and transactions per document; `docs/performance.md` reports it.
 - rc4: Statement cache: search keeps the compiled SQL of its tier statements in a per-process
   LRU cache and binds each search's text, excluded results, access keys and policy parameters
   to it, instead of building and compiling every statement from querysets again. A statement is
