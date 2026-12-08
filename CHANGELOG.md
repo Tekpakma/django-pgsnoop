@@ -1,43 +1,20 @@
 # Changelog
 
-## 1.1.0 (unreleased)
+## 1.0.0 (unreleased)
+
+Release candidate `1.0.0rc1` contains everything below except the entries marked rc2 or rc3;
+`1.0.0rc2` everything except the entries marked rc3; `1.0.0rc3` contains everything.
 
 ### Upgrade notes
 
-- Migration `pgsnoop.0004_access_keys` adds the `access_keys` column with a constant default,
+- rc3: Migration `pgsnoop.0004_access_keys` adds the `access_keys` column with a constant default,
   which rewrites no rows. `pgsnoop.0005_access_keys_index` builds its GIN index with
   `CREATE INDEX CONCURRENTLY`, so writes to the document table continue during the build; it
   runs outside a transaction. If the build fails, drop the invalid `pgsnoop_access_gin` index
   and migrate again.
-- The generated trigger SQL of indexes without access keys is unchanged, so their trigger
+- rc3: The generated trigger SQL of indexes without access keys is unchanged, so their trigger
   migrations need no regeneration. Outbox workers now write the column for every document;
   deploy them together with the migration.
-
-### Changes
-
-- Access keys: an index can declare `AccessKey` fields whose values, such as the group an
-  object belongs to through several foreign key paths, are stored with each document, and
-  return the keys a request may see from `access_keys(context)` (`None` for all, empty for
-  none) and keys it must all carry from `required_access_keys(context)`. Search then filters
-  these indexes with one array comparison on a GIN index instead of embedding their compiled
-  policies in every tier statement, and confirms the final page against the live
-  `scope_queryset()` in one statement before returning it. Denied results are dropped and
-  replaced by spare rows; a full page that becomes shorter is marked incomplete. Keys are kept
-  current by trigger SQL in the writing transaction and by outbox workers when they render.
-  On a 71,500-document inventory with six such models, a member's full-text search planned
-  each statement in 0.5 ms instead of 4.8 ms and finished in 30 ms instead of 124 ms, which
-  mostly exceeded the 100 ms budget before.
-- `SearchStats.denied` and the span attribute `pgsnoop.denied` count results the verification
-  dropped.
-- `tests/benchmark_access.py` compares compiled policies with access keys.
-
-## 1.0.0 (unreleased)
-
-Release candidate `1.0.0rc1` contains everything below except the entries marked rc2;
-`1.0.0rc2` contains everything.
-
-### Upgrade notes
-
 - rc2: **Regenerate the trigger migrations** of outbox indexes with `pgsnoop_makemigrations`
   and apply them. Their triggers now notify workers, and with dependencies their related-table
   triggers queue the changed key instead of the affected roots and their guard triggers are
@@ -67,6 +44,21 @@ Release candidate `1.0.0rc1` contains everything below except the entries marked
 
 ### Changes
 
+- rc3: Access keys: an index can declare `AccessKey` fields whose values, such as the group an
+  object belongs to through several foreign key paths, are stored with each document, and
+  return the keys a request may see from `access_keys(context)` (`None` for all, empty for
+  none) and keys it must all carry from `required_access_keys(context)`. Search then filters
+  these indexes with one array comparison on a GIN index instead of embedding their compiled
+  policies in every tier statement, and confirms the final page against the live
+  `scope_queryset()` in one statement before returning it. Denied results are dropped and
+  replaced by spare rows; a full page that becomes shorter is marked incomplete. Keys are kept
+  current by trigger SQL in the writing transaction and by outbox workers when they render.
+  On a 71,500-document inventory with six such models, a member's full-text search planned
+  each statement in 0.5 ms instead of 4.8 ms and finished in 30 ms instead of 124 ms, which
+  mostly exceeded the 100 ms budget before.
+- rc3: `SearchStats.denied` and the span attribute `pgsnoop.denied` count results the verification
+  dropped.
+- rc3: `tests/benchmark_access.py` compares compiled policies with access keys.
 - rc2: Outbox indexes no longer render or serialize anything inside writes. Writes to related
   tables append the changed key and dependency path to a queue without locks or joins; workers
   expand it to the affected roots in committed data with one statement per path before
