@@ -13,12 +13,24 @@ from django.test import TestCase, TransactionTestCase, tag
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
-from pgsnoop import search
+from pgsnoop import KeywordField, RenderedDocument, search
 from pgsnoop.maintenance import refresh_index
-from pgsnoop.models import OutboxEvent, RelatedEvent, SearchDocument
+from pgsnoop.models import OutboxEvent, RelatedEvent, SearchDocument, SearchKeyword
 from pgsnoop.outbox import BatchResult, OutboxLag, drain, enqueue, lag, process_batch
 
-from .catalog.models import Article, Country, Customer, Shipment, Supplier
+from .catalog.models import (
+    Article,
+    Country,
+    Customer,
+    Group,
+    Network,
+    Pool,
+    Shipment,
+    Subnet,
+    Supplier,
+    VirtualAddress,
+)
+from .catalog.search_indexes import ArticleIndex
 from .test_search import find
 from .test_sync import in_thread
 
@@ -379,6 +391,217 @@ class LeaseTests(TransactionTestCase):
             Event().wait(1.1)
             self.assertEqual(process_batch(), BatchResult(1, 0, 0))
         self.assertEqual(SearchDocument.objects.get(object_id=article.pk).title, "Draft")
+
+
+class CodeArticleIndex(ArticleIndex):
+    code = KeywordField("name", boost=7)
+
+
+def statements(captured, fragment):
+    return [query["sql"] for query in captured if fragment in query["sql"]]
+
+
+class BatchedPublishingTests(TransactionTestCase):
+    def addresses(self, count):
+        group = Group.objects.create(name="Operations")
+        network = Network.objects.create(name="Core", group=group)
+        pool = Pool.objects.create(
+            name="Edge", subnet=Subnet.objects.create(name="Lan", network=network)
+        )
+        VirtualAddress.objects.bulk_create(
+            [VirtualAddress(name=f"vip {n}", pool=pool) for n in range(count)]
+        )
+        return group
+
+    def test_a_batch_reads_its_objects_with_one_query_per_model(self):
+        counts = []
+        for size in (2, 40):
+            with self.subTest(size=size):
+                group = self.addresses(size)
+                Article.objects.bulk_create(
+                    [
+                        Article(owner=1, name=f"Article {size}-{n}", body="x" * n)
+                        for n in range(size)
+                    ]
+                )
+                with CaptureQueriesContext(connection) as captured:
+                    self.assertEqual(process_batch(), BatchResult(2 * size, 0, 0))
+                self.assertEqual(len(statements(captured, 'FROM "catalog_article"')), 1)
+                self.assertEqual(len(statements(captured, 'FROM "catalog_virtualaddress"')), 1)
+                self.assertEqual(len(statements(captured, "pgsnoop_searchdocument")), 2)
+                counts.append(len(captured))
+                # The index's renderer, select_related paths and access keys still apply.
+                article = SearchDocument.objects.get(title=f"Article {size}-1")
+                self.assertEqual(article.metadata, {"length": 1})
+                keyed = SearchDocument.objects.filter(
+                    content_type="catalog.virtualaddress", access_keys=[f"group:{group.pk}"]
+                )
+                self.assertEqual(keyed.count(), size)
+        self.assertEqual(counts[0], counts[1])
+
+    def test_one_failing_render_or_write_leaves_the_others_published(self):
+        articles = Article.objects.bulk_create(
+            [Article(owner=1, name=f"Article {n}", body="text") for n in range(4)]
+        )
+        index = search.indexes[Article]
+        render = index.render
+        broken = {articles[1].pk: "render", articles[2].pk: "write"}
+
+        def flaky(instance):
+            if broken.get(instance.pk) == "render":
+                raise ValueError("bad data")
+            if broken.get(instance.pk) == "write":
+                # PostgreSQL text cannot contain NUL, so writing this document fails.
+                return RenderedDocument({"title": "Broken\x00title"})
+            return render(instance)
+
+        with (
+            patch.object(index, "render", side_effect=flaky),
+            self.assertLogs("pgsnoop", "WARNING") as logs,
+        ):
+            self.assertEqual(process_batch(), BatchResult(2, 2, 0))
+        self.assertEqual(len(logs.records), 2)
+        self.assertEqual(
+            set(SearchDocument.objects.values_list("object_id", flat=True)),
+            {str(articles[0].pk), str(articles[3].pk)},
+        )
+        events = {event.object_id: event for event in OutboxEvent.objects.all()}
+        self.assertEqual(set(events), {str(articles[1].pk), str(articles[2].pk)})
+        self.assertEqual(events[str(articles[1].pk)].last_error, "ValueError")
+        self.assertEqual(events[str(articles[2].pk)].attempts, 1)
+        self.assertNotEqual(events[str(articles[2].pk)].last_error, "")
+        self.assertTrue(all(event.available_at > timezone.now() for event in events.values()))
+
+        OutboxEvent.objects.update(available_at=timezone.now())
+        self.assertEqual(process_batch(), BatchResult(2, 0, 0))
+        self.assertEqual(SearchDocument.objects.count(), 4)
+
+    def test_unreadable_objects_fail_alone(self):
+        article = Article.objects.create(owner=1, name="Readable", body="text")
+        enqueue(Article, ["not-a-number", "999999999", "99999999999999999999"])
+        enqueue(VirtualAddress, ["not-a-uuid"])
+        with self.assertLogs("pgsnoop", "WARNING"):
+            self.assertEqual(process_batch(), BatchResult(3, 2, 0))
+        self.assertEqual(
+            sorted(OutboxEvent.objects.values_list("object_id", "last_error")),
+            [("not-a-number", "ValueError"), ("not-a-uuid", "ValidationError")],
+        )
+        self.assertEqual(
+            list(SearchDocument.objects.values_list("object_id", flat=True)), [str(article.pk)]
+        )
+
+        # A query that fails fails the events of its model only.
+        OutboxEvent.objects.all().delete()
+        Article.objects.create(owner=1, name="Second", body="text")
+        self.addresses(1)
+        with (
+            patch.object(type(search.indexes[Article]), "dependencies", ("missing",)),
+            self.assertLogs("pgsnoop", "WARNING"),
+        ):
+            self.assertEqual(process_batch(), BatchResult(1, 1, 0))
+        self.assertEqual(OutboxEvent.objects.get().content_type, "catalog.article")
+
+    def test_a_revision_replaced_during_the_batch_is_not_acknowledged(self):
+        first, second = Article.objects.bulk_create(
+            [
+                Article(owner=1, name="First", body="text"),
+                Article(owner=1, name="Second", body="text"),
+            ]
+        )
+        index = search.indexes[Article]
+        render = index.render
+
+        def write_meanwhile(instance):
+            if instance.pk == first.pk:
+                # Committed after the batch read the second article.
+                Article.objects.filter(pk=second.pk).update(name="Second, revised")
+            return render(instance)
+
+        with patch.object(index, "render", side_effect=write_meanwhile):
+            self.assertEqual(process_batch(), BatchResult(1, 0, 0, 1))
+        self.assertEqual(SearchDocument.objects.get().title, "First")
+        self.assertEqual(OutboxEvent.objects.get().object_id, str(second.pk))
+        self.assertEqual(process_batch(), BatchResult(1, 0, 0))
+        self.assertEqual(SearchDocument.objects.get(object_id=second.pk).title, "Second, revised")
+
+    def test_an_event_a_writer_holds_does_not_hold_back_the_others(self):
+        first, second = Article.objects.bulk_create(
+            [
+                Article(owner=1, name="First", body="text"),
+                Article(owner=1, name="Second", body="text"),
+            ]
+        )
+        index = search.indexes[Article]
+        render = index.render
+        written, finish = Event(), Event()
+
+        def hold():
+            with transaction.atomic():
+                Article.objects.filter(pk=second.pk).update(name="Second, revised")
+                written.set()
+                if not finish.wait(10):
+                    raise RuntimeError("Writer was not released.")
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+
+            def start_writer(instance):
+                if instance.pk == first.pk and not written.is_set():
+                    pool.submit(in_thread, hold)
+                    self.assertTrue(written.wait(5))
+                return render(instance)
+
+            try:
+                with patch.object(index, "render", side_effect=start_writer):
+                    self.assertEqual(process_batch(), BatchResult(1, 0, 0, 1))
+            finally:
+                finish.set()
+        self.assertEqual(SearchDocument.objects.get().title, "First")
+        self.assertEqual(process_batch(), BatchResult(1, 0, 0))
+        self.assertEqual(SearchDocument.objects.get(object_id=second.pk).title, "Second, revised")
+
+    def test_deletions_changes_and_keywords_are_written_together(self):
+        with patch.dict(search.indexes, {Article: CodeArticleIndex()}):
+            articles = Article.objects.bulk_create(
+                [Article(owner=1, name=f"AR-{n}", body="text") for n in range(4)]
+            )
+            self.assertEqual(process_batch(), BatchResult(4, 0, 0))
+            self.assertEqual(SearchKeyword.objects.count(), 4)
+            Article.objects.filter(pk__in=[articles[0].pk, articles[1].pk]).delete()
+            Article.objects.filter(pk=articles[2].pk).update(name="AR-renamed")
+            enqueue(Article, [articles[3].pk])
+            with CaptureQueriesContext(connection) as captured:
+                self.assertEqual(process_batch(), BatchResult(4, 0, 0))
+            self.assertEqual(len(statements(captured, "pgsnoop_searchdocument")), 1)
+        self.assertEqual(
+            sorted(SearchDocument.objects.values_list("object_id", "title")),
+            sorted([(str(articles[2].pk), "AR-renamed"), (str(articles[3].pk), "AR-3")]),
+        )
+        self.assertEqual(
+            sorted(SearchKeyword.objects.values_list("value", "boost")),
+            [("ar-3", 7), ("ar-renamed", 7)],
+        )
+        # Without keyword fields, the stored keywords are removed.
+        enqueue(Article, [articles[2].pk])
+        self.assertEqual(process_batch(), BatchResult(1, 0, 0))
+        self.assertEqual(list(SearchKeyword.objects.values_list("value", flat=True)), ["ar-3"])
+
+    def test_documents_are_published_in_groups(self):
+        Article.objects.bulk_create(
+            [Article(owner=1, name=f"Article {n}", body="text") for n in range(5)]
+        )
+        with (
+            patch("pgsnoop.outbox.PUBLISH_DOCUMENTS", 2),
+            CaptureQueriesContext(connection) as captured,
+        ):
+            self.assertEqual(process_batch(), BatchResult(5, 0, 0))
+        self.assertEqual(len(statements(captured, 'DELETE FROM "pgsnoop_outboxevent"')), 3)
+        enqueue(Article, Article.objects.values_list("pk", flat=True))
+        with (
+            patch("pgsnoop.outbox.PUBLISH_SECONDS", 0),
+            CaptureQueriesContext(connection) as captured,
+        ):
+            self.assertEqual(process_batch(), BatchResult(5, 0, 0))
+        self.assertEqual(len(statements(captured, 'DELETE FROM "pgsnoop_outboxevent"')), 5)
 
 
 class DrainInTestCaseTests(TestCase):

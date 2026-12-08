@@ -33,6 +33,10 @@ EXPAND_LIMIT = 1000
 # A claimed event is due again after this long, in case its worker died. Renders that take
 # longer may be repeated by another worker, but only the current revision is published.
 LEASE_SECONDS = 60
+# Rendered documents are published together in one transaction, at most this many, and
+# after at most this long, so slow renderers neither delay visibility nor outlast leases.
+PUBLISH_DOCUMENTS = 100
+PUBLISH_SECONDS = 1.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,65 +78,159 @@ def enqueue(
             )
 
 
-def _write_document(cursor, event, index, rendered, access_keys):
+@dataclass(frozen=True, slots=True)
+class _Claim:
+    id: int
+    content_type: str
+    object_id: str
+    revision: int
+    attempts: int
+
+
+@dataclass(frozen=True, slots=True)
+class _Document:
+    """A rendered event ready to publish: the values of the index's fields in declaration
+    order, metadata as JSON and sorted access keys, or no values if the object is gone."""
+
+    event: _Claim
+    values: tuple[str, ...] | None
+    metadata: str = "{}"
+    access_keys: tuple[str, ...] = ()
+
+
+def _write(cursor, label, index, documents):
+    """Write the documents of one index in one statement and return the IDs of their events.
+
+    Each document is upserted, or deleted if its object is gone, and its keywords get only
+    the difference to what is stored. Documents whose event no longer has the claimed
+    revision are skipped. The statement reads the events without locking them.
+    """
     fields = index.fields()
-    values = {}
-    weights = []
-    keywords = []
-    for number, (name, field) in enumerate(fields.items()):
-        alias = f"field_{number}"
-        value = rendered.values.get(name)
-        if value is not None and not isinstance(value, str):
-            raise TypeError("Rendered search values must be strings or None.")
-        values[name] = (alias, value or "")
-        weights.append((alias, field.weight))
-        if isinstance(field, KeywordField):
-            keywords.append((value or "", field.boost))
-    projections = ", ".join(f"%s::text AS {alias}" for alias, _ in values.values())
-    description = values["description"][0] if "description" in values else "''"
-    searchable_text = ", ".join(alias for alias, _ in values.values())
+    aliases = {name: f"field_{number}" for number, name in enumerate(fields)}
+    columns = ", ".join(aliases.values())
+    keywords = [
+        f'(left(lower(document.{aliases[name]}), 512) COLLATE "C", {field.boost}::smallint)'
+        for name, field in fields.items()
+        if isinstance(field, KeywordField)
+    ]
+    content_type = literal(label)
+    if keywords:
+        desired = f"""
+            SELECT document.document_id, token.value, max(token.boost) AS boost
+            FROM documents document
+            CROSS JOIN LATERAL (VALUES {", ".join(keywords)}) AS token(value, boost)
+            WHERE token.value <> ''
+            GROUP BY document.document_id, token.value
+        """
+        added = f""", added AS (
+            INSERT INTO {KEYWORD} AS keyword (document_id, value, boost)
+            SELECT document_id, value, boost FROM desired
+            WHERE NOT EXISTS (
+                SELECT FROM {KEYWORD} current
+                WHERE current.document_id = desired.document_id
+                  AND current.value = desired.value AND current.boost = desired.boost
+            )
+            ORDER BY document_id, value
+            ON CONFLICT (document_id, value) DO UPDATE SET boost = EXCLUDED.boost
+        )"""
+    else:
+        desired = "SELECT NULL::bigint AS document_id, NULL::text AS value WHERE false"
+        added = ""
     cursor.execute(
         f"""
-        INSERT INTO {DOCUMENT} AS indexed
-            (content_type, object_id, title, description, searchable_text, vector,
-             metadata, schema_version, revision, access_keys)
-        SELECT %s, %s, {values["title"][0]}, {description}, left(concat_ws(' ', {searchable_text}), 16384),
-               {vector_sql(weights)}, %s::jsonb, %s, 1, %s::text[]
-        FROM (SELECT {projections}) AS fields
-        {document_update_sql(access=True)}
-    """,
+        WITH batch AS (
+            SELECT batch.*
+            FROM unnest(%s::bigint[], %s::bigint[], %s::text[], %s::boolean[], %s::text[],
+                        %s::text[], {", ".join("%s::text[]" for _ in aliases)})
+                AS batch(event_id, revision, object_id, deleted, metadata, access_keys,
+                         {columns})
+            JOIN {OUTBOX} queued ON queued.id = batch.event_id
+                AND queued.revision = batch.revision
+        ), removed AS (
+            DELETE FROM {DOCUMENT} indexed USING batch
+            WHERE batch.deleted AND indexed.content_type = {content_type}
+              AND indexed.object_id = batch.object_id
+        ), upserted AS (
+            INSERT INTO {DOCUMENT} AS indexed
+                (content_type, object_id, title, description, searchable_text, vector,
+                 metadata, schema_version, revision, access_keys)
+            SELECT {content_type}, object_id, {aliases["title"]},
+                   {aliases.get("description", "''")},
+                   left(concat_ws(' ', {columns}), 16384),
+                   {vector_sql([(aliases[name], field.weight) for name, field in fields.items()])},
+                   metadata::jsonb, {int(index.schema_version)}, 1,
+                   ARRAY(SELECT key.value
+                         FROM jsonb_array_elements_text(access_keys::jsonb)
+                             WITH ORDINALITY AS key(value, position)
+                         ORDER BY key.position)
+            FROM batch WHERE NOT deleted
+            ORDER BY object_id COLLATE "C"
+            {document_update_sql(access=True)}
+            RETURNING indexed.id, indexed.object_id
+        ), documents AS (
+            SELECT coalesce(upserted.id, existing.id) AS document_id, batch.*
+            FROM batch
+            LEFT JOIN upserted ON upserted.object_id = batch.object_id
+            LEFT JOIN {DOCUMENT} existing ON existing.content_type = {content_type}
+                AND existing.object_id = batch.object_id
+            WHERE NOT batch.deleted
+        ), desired AS ({desired}
+        ), unwanted AS (
+            DELETE FROM {KEYWORD} keyword USING documents document
+            WHERE keyword.document_id = document.document_id
+              AND NOT EXISTS (
+                SELECT FROM desired
+                WHERE desired.document_id = keyword.document_id
+                  AND desired.value = keyword.value
+              )
+        ){added}
+        SELECT event_id FROM batch
+        """,
         [
-            event.content_type,
-            event.object_id,
-            json.dumps(dict(rendered.metadata), allow_nan=False),
-            index.schema_version,
-            access_keys,
-            *(value for _, value in values.values()),
+            [document.event.id for document in documents],
+            [document.event.revision for document in documents],
+            [document.event.object_id for document in documents],
+            [document.values is None for document in documents],
+            [document.metadata for document in documents],
+            [json.dumps(document.access_keys) for document in documents],
+            *(
+                [document.values[number] if document.values else "" for document in documents]
+                for number in range(len(aliases))
+            ),
         ],
     )
+    return {row[0] for row in cursor.fetchall()}
+
+
+def _acknowledge(cursor, events):
+    """Delete the events that still have the claimed revision, locking each only if no
+    writer holds it. Returns, per event ID, True when acknowledged, None when a writer held
+    the event, and False when a newer revision replaced it or the event is gone."""
     cursor.execute(
         f"""
-        DELETE FROM {KEYWORD} keyword USING {DOCUMENT} indexed
-        WHERE keyword.document_id = indexed.id
-          AND indexed.content_type = %s AND indexed.object_id = %s
-    """,
-        [event.content_type, event.object_id],
-    )
-    if keywords:
-        values_sql = ", ".join(
-            '(left(lower(%s::text), 512) COLLATE "C", %s::smallint)' for _ in keywords
+        WITH batch AS (
+            SELECT * FROM unnest(%s::bigint[], %s::bigint[]) AS batch(id, revision)
+        ), current AS (
+            SELECT queued.id, queued.revision FROM {OUTBOX} queued
+            WHERE queued.id IN (SELECT id FROM batch) FOR UPDATE SKIP LOCKED
+        ), acknowledged AS (
+            DELETE FROM {OUTBOX} queued USING current, batch
+            WHERE queued.id = current.id AND batch.id = current.id
+              AND batch.revision = current.revision
+            RETURNING queued.id
         )
-        cursor.execute(
-            f"""
-            INSERT INTO {KEYWORD} (document_id, value, boost)
-            SELECT indexed.id, tokens.value, max(tokens.boost)
-            FROM {DOCUMENT} indexed
-            CROSS JOIN LATERAL (VALUES {values_sql}) AS tokens(value, boost)
-            WHERE indexed.content_type = %s AND indexed.object_id = %s AND tokens.value <> ''
-            GROUP BY indexed.id, tokens.value
+        SELECT batch.id, current.id IS NOT NULL, acknowledged.id IS NOT NULL,
+               EXISTS (SELECT FROM {OUTBOX} queued WHERE queued.id = batch.id)
+        FROM batch
+        LEFT JOIN current ON current.id = batch.id
+        LEFT JOIN acknowledged ON acknowledged.id = batch.id
         """,
-            [*(part for pair in keywords for part in pair), event.content_type, event.object_id],
-        )
+        [[event.id for event in events], [event.revision for event in events]],
+    )
+    return {
+        event_id: True if acknowledged else None if exists and not locked else False
+        for event_id, locked, acknowledged, exists in cursor.fetchall()
+    }
 
 
 def _savepoint(using):
@@ -160,56 +258,120 @@ def _access_keys(index, instance):
     return sorted(keys)
 
 
-def _render(event, using, indexes):
-    """Render the current state of an event's object and its access keys, or None when the
-    object no longer exists."""
-    model, index = indexes[event.content_type]
-    source = model._base_manager.using(using)
-    if index.dependencies:
-        source = source.select_related(*index.dependencies)
-    instance = source.filter(pk=event.object_id).first()
+def _load(events, using, indexes):
+    """Read the objects of claimed events with one query per model, through the queryset
+    rendering uses. Returns the instance, or None for a deleted object, by event ID, and
+    the events whose object could not be read with their errors."""
+    loaded: dict[int, Model | None] = {}
+    failures = []
+    by_label: dict[str, list[_Claim]] = {}
+    for event in events:
+        by_label.setdefault(event.content_type, []).append(event)
+    for label, group in by_label.items():
+        model, index = indexes[label]
+        keys = {}
+        for event in group:
+            try:
+                # As filter(pk=...) prepares the ID, so a malformed ID fails as it always did.
+                keys[event.id] = model._meta.pk.get_prep_value(event.object_id)
+            except Exception as error:
+                failures.append((event, error))
+        if not keys:
+            continue
+        source = model._base_manager.using(using)
+        if index.dependencies:
+            source = source.select_related(*index.dependencies)
+        try:
+            # Keep a failure from breaking a caller's transaction.
+            with _savepoint(using):
+                instances = {
+                    instance.pk: instance
+                    for instance in source.filter(pk__in=list(set(keys.values()))).order_by()
+                }
+        except Exception as error:
+            failures += [(event, error) for event in group if event.id in keys]
+            continue
+        loaded.update((event_id, instances.get(key)) for event_id, key in keys.items())
+    return loaded, failures
+
+
+def _render(event, index, instance):
+    """Render a loaded object and its access keys into a document ready to publish, or a
+    deletion when the object no longer exists."""
     if instance is None:
-        return None
+        return _Document(event, None)
     rendered = index.render(instance)
     if not isinstance(rendered, RenderedDocument):
         raise TypeError("An outbox renderer must return RenderedDocument.")
-    return rendered, _access_keys(index, instance)
+    values = []
+    for name in index.fields():
+        value = rendered.values.get(name)
+        if value is not None and not isinstance(value, str):
+            raise TypeError("Rendered search values must be strings or None.")
+        values.append(value or "")
+    return _Document(
+        event,
+        tuple(values),
+        json.dumps(dict(rendered.metadata), allow_nan=False),
+        tuple(_access_keys(index, instance)),
+    )
 
 
-def _publish(event, using, indexes, rendered):
-    """Publish a rendered revision and acknowledge it, if it is still the current one.
+def _publish(using, indexes, documents):
+    """Publish rendered documents and acknowledge their events in one transaction, each
+    only if its revision is still the claimed one.
 
-    The event row is locked only by the last statement, right before commit, and only if no
-    writer holds it, so a writer never waits for more than that statement. Returns True when
-    published, False when a newer revision replaced it, and None when a writer held the row.
+    The documents are written first; the events are locked only by the last statement,
+    right before commit, and only if no writer holds them, so a writer never waits for
+    more than that statement. If any written document cannot be acknowledged, the
+    transaction rolls back and the acknowledged ones are published again without it.
+    Returns the published documents, those a writer held, and those a newer revision
+    replaced.
     """
-    with transaction.atomic(using=using), connections[using].cursor() as cursor:
-        if rendered is None:
-            cursor.execute(
-                f"DELETE FROM {DOCUMENT} WHERE content_type = %s AND object_id = %s",
-                [event.content_type, event.object_id],
-            )
-        else:
-            _write_document(cursor, event, indexes[event.content_type][1], *rendered)
-        cursor.execute(
-            f"""
-            WITH current AS (
-                SELECT id, revision FROM {OUTBOX} WHERE id = %s FOR UPDATE SKIP LOCKED
-            ), acknowledged AS (
-                DELETE FROM {OUTBOX} queued USING current
-                WHERE queued.id = current.id AND current.revision = %s
-                RETURNING 1
-            )
-            SELECT (SELECT count(*) FROM current), (SELECT count(*) FROM acknowledged),
-                   EXISTS (SELECT FROM {OUTBOX} WHERE id = %s)
-            """,
-            [event.id, event.revision, event.id],
-        )
-        locked, acknowledged, exists = cursor.fetchone()
-        if acknowledged:
-            return True
-        transaction.set_rollback(True, using=using)
-        return None if exists and not locked else False
+    held: list[_Document] = []
+    replaced: list[_Document] = []
+    while documents:
+        with transaction.atomic(using=using), connections[using].cursor() as cursor:
+            written = set()
+            for label in dict.fromkeys(document.event.content_type for document in documents):
+                group = [d for d in documents if d.event.content_type == label]
+                written |= _write(cursor, label, indexes[label][1], group)
+            replaced += [d for d in documents if d.event.id not in written]
+            documents = [d for d in documents if d.event.id in written]
+            outcome = _acknowledge(cursor, [d.event for d in documents]) if documents else {}
+            if all(outcome.values()):
+                return documents, held, replaced
+            transaction.set_rollback(True, using=using)
+        held += [d for d in documents if outcome[d.event.id] is None]
+        replaced += [d for d in documents if outcome[d.event.id] is False]
+        documents = [d for d in documents if outcome[d.event.id]]
+    return [], held, replaced
+
+
+def _publish_isolated(using, indexes, documents):
+    """`_publish()` the documents together; if that fails, for example on one document's
+    data, publish each on its own so that only the failing ones are retried later.
+    Returns the published, held and replaced documents and the number that failed."""
+    if len(documents) > 1:
+        try:
+            return (*_publish(using, indexes, documents), 0)
+        except Exception:
+            # Nothing was committed: the transaction rolled back as a whole.
+            pass
+    published: list[_Document] = []
+    held: list[_Document] = []
+    replaced: list[_Document] = []
+    failed = 0
+    for document in documents:
+        try:
+            outcome = _publish(using, indexes, [document])
+        except Exception as error:
+            _fail(document.event, using, error)
+            failed += 1
+            continue
+        for total, part in zip((published, held, replaced), outcome):
+            total += part
+    return published, held, replaced, failed
 
 
 def _fail(event, using, error):
@@ -235,15 +397,6 @@ def _fail(event, using, error):
             """,
             [event.attempts + 1, delay, type(error).__name__[:128], event.id, event.revision],
         )
-
-
-@dataclass(frozen=True, slots=True)
-class _Claim:
-    id: int
-    content_type: str
-    object_id: str
-    revision: int
-    attempts: int
 
 
 def _claim(using, labels, batch_size, max_event_id):
@@ -295,7 +448,8 @@ def process_batch(
     max_event_id: int | None = None,
 ) -> BatchResult:
     """Expand committed related changes to root events, then lease a batch of due root
-    events, render each and publish it only if its revision is still current."""
+    events, read their objects with one query per model, render each, and publish the
+    documents in groups, each only if its revision is still current."""
     if not 1 <= batch_size <= 1000:
         raise ValueError("batch_size must be between 1 and 1000.")
     indexes = {
@@ -306,30 +460,48 @@ def process_batch(
     }
     expanded = _expand(using, indexes)
     processed = failed = superseded = 0
-    busy = []
-    for event in _claim(using, list(indexes), batch_size, max_event_id):
+    claims = _claim(using, list(indexes), batch_size, max_event_id)
+    loaded, unreadable = _load(claims, using, indexes)
+    for event, error in unreadable:
+        _fail(event, using, error)
+        failed += 1
+    busy: list[_Document] = []
+    pending: list[_Document] = []
+    since = monotonic()
+
+    def publish():
+        nonlocal processed, failed, superseded, since
+        published, held, replaced, errors = _publish_isolated(using, indexes, pending)
+        processed += len(published)
+        # A writer holds the row: it replaces the revision or rolls back meanwhile.
+        busy.extend(held)
+        superseded += len(replaced)
+        failed += errors
+        pending.clear()
+        since = monotonic()
+
+    for event in claims:
+        if event.id not in loaded:
+            continue
         try:
             # Renderers may query; keep a failure from breaking a caller's transaction.
             with _savepoint(using):
-                rendered = _render(event, using, indexes)
-            published = _publish(event, using, indexes, rendered)
+                document = _render(event, indexes[event.content_type][1], loaded[event.id])
         except Exception as error:
             _fail(event, using, error)
             failed += 1
             continue
-        if published is None:
-            # A writer holds the row: it replaces the revision or rolls back meanwhile.
-            busy.append((event, rendered))
-        elif published:
-            processed += 1
-        else:
-            superseded += 1
-    for event, rendered in busy:
+        pending.append(document)
+        if len(pending) >= PUBLISH_DOCUMENTS or monotonic() - since >= PUBLISH_SECONDS:
+            publish()
+    if pending:
+        publish()
+    if busy:
         # Still held: the writer's commit makes the event due; after a rollback, the lease.
-        if _publish(event, using, indexes, rendered):
-            processed += 1
-        else:
-            superseded += 1
+        published, held, replaced, errors = _publish_isolated(using, indexes, busy)
+        processed += len(published)
+        superseded += len(held) + len(replaced)
+        failed += errors
     return BatchResult(processed, failed, expanded, superseded)
 
 
