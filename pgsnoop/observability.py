@@ -47,7 +47,8 @@ class SearchStats:
     False when the time budget ran out or a provider failed; `failed_providers` lists the keys
     of providers that raised or ran out of time. `denied` counts candidates found through
     stored access keys that the live policy rejected, for example while keys still lag
-    behind a move to another group.
+    behind a move to another group. `statement_cache_hits` counts statements whose SQL came
+    from the statement cache and `statement_cache_misses` those compiled and added to it.
     """
 
     kind: str = "search"
@@ -59,6 +60,8 @@ class SearchStats:
     complete: bool = True
     failed_providers: list[str] = field(default_factory=list)
     denied: int = 0
+    statement_cache_hits: int = 0
+    statement_cache_misses: int = 0
 
 
 _current: ContextVar[SearchStats | None] = ContextVar("pgsnoop_search_stats", default=None)
@@ -81,6 +84,9 @@ def _attributes(stats: SearchStats) -> dict[str, Any]:
         attributes["pgsnoop.failed_providers"] = stats.failed_providers
     if stats.denied:
         attributes["pgsnoop.denied"] = stats.denied
+    if stats.statement_cache_hits or stats.statement_cache_misses:
+        attributes["pgsnoop.statement_cache.hits"] = stats.statement_cache_hits
+        attributes["pgsnoop.statement_cache.misses"] = stats.statement_cache_misses
     for tier, elapsed in stats.tier_ms.items():
         attributes[f"pgsnoop.tier.{tier}.ms"] = elapsed
     return attributes

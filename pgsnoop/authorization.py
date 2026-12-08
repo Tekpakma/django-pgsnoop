@@ -1,6 +1,7 @@
 from contextlib import asynccontextmanager, nullcontext
 
 from asgiref.sync import sync_to_async
+from django.contrib.postgres.fields import ArrayField
 from django.core.exceptions import ImproperlyConfigured
 from django.db import connections, transaction
 from django.db.models import (
@@ -12,6 +13,7 @@ from django.db.models import (
     Q,
     QuerySet,
     Subquery,
+    TextField,
     Value,
     When,
 )
@@ -305,10 +307,24 @@ def authorized_documents(documents, scopes, filters, access=None):
 def _key_filter(any_of, all_of):
     keys = Q()
     if any_of is not None:
-        keys &= Q(access_keys__overlap=sorted(any_of))
+        keys &= Q(access_keys__overlap=_Keys(any_of))
     if all_of:
-        keys &= Q(access_keys__contains=sorted(all_of))
+        keys &= Q(access_keys__contains=_Keys(all_of))
     return keys
+
+
+class _Keys(Expression):
+    """Keys as one text[] parameter, so that the SQL is the same for any number of keys and
+    a statement can be reused for another request."""
+
+    output_field = ArrayField(TextField())
+
+    def __init__(self, keys):
+        super().__init__()
+        self.keys = sorted(keys)
+
+    def as_sql(self, compiler, connection):
+        return "%s", [self.keys]
 
 
 def _not_pending(documents, label):

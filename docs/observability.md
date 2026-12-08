@@ -17,6 +17,8 @@ Every search reports what it did, for metrics and tracing. Neither contains the 
 | `complete` | False when the time budget ran out or a provider failed; the same value as `SearchResponse.complete`. |
 | `failed_providers` | Keys of providers that raised or ran out of time. |
 | `denied` | Results of indexes with [access keys](authorization.md#live-verification) that the live policy rejected at verification, for example while their keys lag behind a move. |
+| `statement_cache_hits` | Statements whose SQL came from the [statement cache](performance.md#statement-cache). |
+| `statement_cache_misses` | Statements compiled and added to the statement cache. Statements that cannot be cached count as neither. |
 
 For example, with `prometheus_client`:
 
@@ -59,6 +61,7 @@ With `opentelemetry-api` installed, for example through the `otel` extra, every 
 | `pgsnoop.tier.<tier>.ms` | The wall time of one tier, for example `pgsnoop.tier.50.ms`. |
 | `pgsnoop.failed_providers` | Present when a provider failed. |
 | `pgsnoop.denied` | Present when verification dropped results, as in `SearchStats`. |
+| `pgsnoop.statement_cache.hits` | Present with `pgsnoop.statement_cache.misses` when the search used the statement cache, as in `SearchStats`. |
 
 A search that raises records the exception on its span and sets the error status.
 

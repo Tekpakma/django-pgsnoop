@@ -106,6 +106,26 @@ results = search.search(
 
 `match()` receives the query, whose `text` attribute holds the search text, the candidate document queryset, and the requested limit. Return `None` when the strategy does not apply to the query.
 
+### Statement cache
+
+Search caches the compiled SQL of the built-in strategies' statements, see [Performance](performance.md#statement-cache). A custom strategy's statements are compiled for every search unless it defines `statement_cache_key(query)`. Return a hashable value that, together with the strategy's class, determines the SQL that `match()` produces for this query, or `None` to compile this query's statements. Search then reuses the SQL for other queries with the same key and binds their text. Opt in only if all of the following hold:
+
+- `match()` takes request values only from `query.text` and passes the text unchanged into Django, as in `Value(query.text)` or `Q(description__iexact=query.text)`. A value derived from it, such as `query.text.lower()`, would be cached with the first query's value. Search compiles statements again whose parameters or SQL contain the text, as `icontains` patterns do, but it cannot detect every derived value.
+- Everything else that changes the SQL, such as the strategy's configuration or the number of words, is part of the returned key. The limit is part of the cache key already.
+- The SQL does not embed the `documents` queryset. Search detects this and compiles such statements every time.
+
+```python
+@dataclass(frozen=True)
+class ExactDescriptionMatch:
+    tier: int = 45
+
+    def match(self, query, documents, *, limit):
+        return Match(Q(description__iexact=query.text), Value(0.0))
+
+    def statement_cache_key(self, query):
+        return ()  # The SQL is the same for every query.
+```
+
 ### Command palettes
 
 For a command palette, use `IdentifierMatch(stop_on_unique=True)` in place of the exact identifier strategy when the application recognizes a complete identifier. If the exact tier yields one authorized model hit and would otherwise continue, search returns it without running lower tiers, including providers in those tiers. Zero or multiple authorized exact hits continue through the remaining strategies. Use `IdentifierMatch(prefix=True)` for a declared identifier prefix. `FuzzyMatch(fallback_only=True)` spends time on typo recovery only when earlier tiers found no authorized model hit.

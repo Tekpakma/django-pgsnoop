@@ -14,14 +14,14 @@ SemVer covers these interfaces. A 1.x release does not remove or rename them, ch
 | --- | --- |
 | Python package | Every name in `pgsnoop.__all__`: `search`, `SearchRegistry`, `SearchIndex`, `TextField`, `KeywordField`, `StoredField`, `AccessKey`, `SearchContext`, `SearchOptions`, `SearchResult`, `SearchResponse`, `RenderedDocument`, `SearchProvider`, `ProviderHit`, `Tier`, and `LookupTimeout`, with their documented attributes, arguments and methods. |
 | Access keys | `AccessKey`, `SearchIndex.access_keys()`, `aaccess_keys()`, `required_access_keys()` and `access_key_fields()`, the key format `"<namespace>:<value>"`, and the guarantee that every result of an index with keys is confirmed against `scope_queryset()` before it is returned. The number of spare rows and the verification timeout are not stable. |
-| Strategies | The public classes and constants in `pgsnoop.strategies`: `SearchStrategy`, `Match`, `IdentifierMatch`, `TitleMatch`, `FullTextMatch`, `FullTextPrefixMatch`, `FuzzyMatch`, and `DEFAULT_STRATEGIES`. |
+| Strategies | The public classes and constants in `pgsnoop.strategies`: `SearchStrategy`, `Match`, `IdentifierMatch`, `TitleMatch`, `FullTextMatch`, `FullTextPrefixMatch`, `FuzzyMatch`, and `DEFAULT_STRATEGIES`, and the optional `statement_cache_key(query)` method of custom strategies. Which statements the statement cache keeps is not stable. |
 | Strawberry | `search_field()`, `search_response_field()`, `deferred_search_field()`, and `request_context()` in `pgsnoop.contrib.strawberry`, and the GraphQL types and fields they produce: `SearchResult` and `SearchResponse`. New GraphQL fields may be added in minor releases. |
 | Favourites | `pgsnoop.contrib.favorites`: `favorites()`, `afavorites()`, `save_favorites()`, `asave_favorites()`, `Favorite`, the `PGSNOOP_FAVORITES` options, and the table created by its migrations. |
 | Async | `pgsnoop.aio.aclose()`. |
 | Observability | `pgsnoop.observability.search_completed`, `SearchStats` and its fields, and the span names and attribute keys. Minor releases may add fields and attributes; the number of statements a search runs is not stable. |
 | Outbox | `pgsnoop.outbox.enqueue()`, `process_batch()`, `drain()`, and their `BatchResult`, and `lag()` with its `OutboxLag`. |
 | Semantic search | The `pgsnoop.vector` app, `pgsnoop.vector.strategies.SemanticMatch`, and `store_embedding()`. |
-| Settings | `PGSNOOP_SEARCH_ALIAS`, `PGSNOOP_OPTIONS`, `PGSNOOP_LOOKUP_TIMEOUT_MS`, `PGSNOOP_ASYNC_POOL`, and `PGSNOOP_ASYNC_MODE`, with their documented keys and defaults. |
+| Settings | `PGSNOOP_SEARCH_ALIAS`, `PGSNOOP_OPTIONS`, `PGSNOOP_LOOKUP_TIMEOUT_MS`, `PGSNOOP_ASYNC_POOL`, `PGSNOOP_ASYNC_MODE`, and `PGSNOOP_STATEMENT_CACHE_SIZE`, with their documented keys and defaults. |
 | Commands | `pgsnoop_makemigrations`, `pgsnoop_sql`, `pgsnoop_worker`, `pgsnoop_inspect`, `pgsnoop_reconcile`, and `pgsnoop_rebuild`, with their documented arguments and options, exit status, and the keys of `pgsnoop_inspect --json`. Human-readable output may change. |
 | System checks | The check IDs `pgsnoop.E001` to `pgsnoop.E007` and what they report. Messages and hints may change. |
 | Result shapes | The fields of `SearchResult`, `SearchResponse` (`results`, `complete`) and `ProviderHit`, and the keys returned by `SearchResult.as_dict()`. A minor release may add fields with defaults. |
@@ -43,7 +43,7 @@ A documented exception, such as `LookupTimeout` or `ImproperlyConfigured` for an
 These may change in any release without notice:
 
 - Names that start with an underscore, in any module.
-- Modules and objects not listed above, including `pgsnoop.engine`, `pgsnoop.aio` apart from `aclose()`, `pgsnoop.authorization`, `pgsnoop.lookup`, `pgsnoop.scope_first`, `pgsnoop.statements`, `pgsnoop.trigger_sql`, `pgsnoop.indexing`, `pgsnoop.migration_plan`, `pgsnoop.checks`, and `pgsnoop.maintenance`. Use the management commands for maintenance.
+- Modules and objects not listed above, including `pgsnoop.engine`, `pgsnoop.aio` apart from `aclose()`, `pgsnoop.authorization`, `pgsnoop.lookup`, `pgsnoop.scope_first`, `pgsnoop.statement_cache`, `pgsnoop.statements`, `pgsnoop.trigger_sql`, `pgsnoop.indexing`, `pgsnoop.migration_plan`, `pgsnoop.checks`, and `pgsnoop.maintenance`. Use the management commands for maintenance.
 - The trigger function names and SQL text inside the generated migrations.
 - The layout of the document, keyword, outbox and embedding tables (`SearchDocument`, `SearchKeyword`, `OutboxEvent`, `RelatedEvent`, `SearchEmbedding`). They change only through migrations shipped with pgsnoop. Do not query or write them directly.
 - Log messages on the `pgsnoop` logger. The logger name is stable.

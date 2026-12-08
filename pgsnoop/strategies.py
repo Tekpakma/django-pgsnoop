@@ -18,6 +18,13 @@ class Match:
 
 
 class SearchStrategy(Protocol):
+    """A ranking strategy: `match()` returns a predicate and score for the documents of one
+    tier, or None when it does not apply to the query.
+
+    A strategy may also define `statement_cache_key(query)` to let search reuse the compiled
+    SQL of its statements, see the statement cache in the search documentation.
+    """
+
     @property
     def tier(self) -> int: ...
 

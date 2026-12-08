@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from django.core.exceptions import EmptyResultSet
+from django.db.models import Value
+from django.db.models.expressions import Col
 
 RESULT_ORDER = ("-_score", "-_priority", "content_type", "object_id")
 
@@ -20,6 +22,8 @@ class Statement:
     decode: Callable[[Sequence[Sequence[Any]]], list[Any]]
     # A capped read can return None on cancellation while the transaction remains usable.
     optional_timeout_ms: int | None = None
+    # The first decoded row is the scope-first decision, see scope_first.scoped_statement().
+    scoped: bool = False
 
 
 def _compile(queryset):
@@ -34,6 +38,46 @@ def _converted(compiler, rows):
     return compiler.results_iter([rows])
 
 
+def _converter(compiler):
+    """Django's row conversion for the compiled columns, without keeping the query.
+
+    Statements can be cached across requests, and the query holds the values of the request
+    that compiled it. Converters of computed columns, such as a score, only read the output
+    field, so they receive a stand-in instead of an expression that may hold the search text.
+    """
+    fields = [column[0] for column in compiler.select[: compiler.col_count]]
+    if compiler.has_composite_fields(fields):  # pragma: no cover - not used by search
+        return lambda rows: _converted(compiler, rows)
+    converters = [
+        (position, functions, expression if isinstance(expression, Col) else _stand_in(expression))
+        for position, (functions, expression) in compiler.get_converters(fields).items()
+    ]
+    connection = compiler.connection
+    width = compiler.col_count if compiler.has_extra_select else None
+
+    def convert(rows):
+        if width is not None:
+            rows = [row[:width] for row in rows]
+        if not converters:
+            return rows
+        converted = []
+        for row in rows:
+            row = list(row)
+            for position, functions, expression in converters:
+                value = row[position]
+                for function in functions:
+                    value = function(value, expression, connection)
+                row[position] = value
+            converted.append(row)
+        return converted
+
+    return convert
+
+
+def _stand_in(expression):
+    return Value(None, output_field=expression.output_field)
+
+
 def values_statement(queryset) -> Statement | None:
     """Compile a values() queryset. Returns None when it cannot match any row."""
     query = queryset.query
@@ -45,9 +89,10 @@ def values_statement(queryset) -> Statement | None:
         names = list(selected)
     else:
         names = [*query.extra_select, *query.values_select, *query.annotation_select]
+    convert = _converter(compiler)
 
     def decode(rows):
-        return [dict(zip(names, row, strict=True)) for row in _converted(compiler, rows)]
+        return [dict(zip(names, row, strict=True)) for row in convert(rows)]
 
     return Statement(sql, params, decode)
 

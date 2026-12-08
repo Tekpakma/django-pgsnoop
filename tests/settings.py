@@ -64,3 +64,5 @@ DATABASES["sqlite"] = {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 USE_TZ = True
 PGSNOOP_OPTIONS = {"timeout_ms": 2000, "jit": False}
+# Compile every statement taken from the statement cache again and compare.
+PGSNOOP_STATEMENT_CACHE_VERIFY = True

@@ -18,10 +18,13 @@ from typing import Any
 from django.conf import settings
 from django.core.exceptions import EmptyResultSet
 from django.db import OperationalError, connections, transaction
-from django.db.models import Case, IntegerField, Q, Subquery, Value, When
+from django.db.models import BooleanField, Case, Expression, IntegerField, Q, Subquery, Value, When
 from psycopg.errors import QueryCanceled
 
+from . import scope_first as scope_first_module
+from . import statement_cache
 from .authorization import (
+    CompiledFilter,
     authorized_documents,
     checked_queryset,
     compiled_filter,
@@ -36,6 +39,7 @@ from .fields import MAX_FIELD_BOOST, KeywordField
 from .models import SearchDocument
 from .observability import current_stats
 from .scope_first import keyed_documents, scope_keys, scoped_statement
+from .statement_cache import Slot, SlotText, Uncacheable
 from .statements import RESULT_ORDER, Statement, instances_statement, values_statement
 from .strategies import (
     DEFAULT_STRATEGIES,
@@ -43,6 +47,7 @@ from .strategies import (
     FullTextPrefixMatch,
     FuzzyMatch,
     IdentifierMatch,
+    TitleMatch,
 )
 from .types import (
     SearchContext,
@@ -261,35 +266,29 @@ def _matching_rows(match, documents, priority, limit):
     )[:limit]
 
 
-def _constant_score_rows(match, documents, scopes, filters, access, limit):
+def _constant_score_rows(match, documents, branches, limit):
     # The score and model priority are constant within each branch. PostgreSQL can
     # walk the object ID index in the final tie order and stop after enough visible hits.
-    branches = [
-        _matching_rows(
-            match,
-            authorized_documents(documents, {model: entry}, filters, access),
-            Value(entry[0].priority),
-            limit,
-        )
-        for model, entry in scopes.items()
+    rows = [
+        _matching_rows(match, documents.filter(predicate), Value(priority), limit)
+        for priority, predicate in branches
     ]
-    if not branches:
+    if not rows:
         return None
-    first, *rest = branches
+    first, *rest = rows
     return first.union(*rest, all=True).order_by(*RESULT_ORDER)[:limit] if rest else first
 
 
-def _highest_prefix_rows(match, documents, scopes, filters, access, limit):
+def _strongest(scopes):
     # Only current schema versions are eligible, so a model must declare this boost.
-    strongest = {
-        model: entry
-        for model, entry in scopes.items()
+    return [
+        model
+        for model, (index, _) in scopes.items()
         if any(
             isinstance(field, KeywordField) and field.boost == MAX_FIELD_BOOST
-            for field in entry[0].fields().values()
+            for field in index.fields().values()
         )
-    }
-    return _constant_score_rows(match, documents, strongest, filters, access, limit)
+    ]
 
 
 def _word_prefix_probe(match, documents, groups, limit):
@@ -344,6 +343,92 @@ def prepare(registry, query, limit, options, using, models):
     return query, options, using, sources
 
 
+# Strategies whose SQL depends only on their configuration and on whether match() applies;
+# the search text reaches it only unchanged. Subclasses are not included.
+_BUILT_IN = frozenset({IdentifierMatch, TitleMatch, FullTextMatch, FullTextPrefixMatch, FuzzyMatch})
+
+
+class _NotReusable(Expression):
+    """Stands in for the document queryset passed to a strategy's match() while compiling a
+    statement for the cache: the authorization it would embed is request-specific."""
+
+    conditional = True
+    output_field = BooleanField()
+
+    def as_sql(self, compiler, connection):
+        raise Uncacheable
+
+
+def _marked(compiled, prefix):
+    return CompiledFilter(
+        compiled.sql, [Slot((prefix, k)) for k in range(len(compiled.params))], compiled.alias
+    )
+
+
+def _slots(prefix, params):
+    return {(prefix, k): param for k, param in enumerate(params)}
+
+
+# Ends the key of a strategy outside pgsnoop, whose statements are checked more strictly.
+_CUSTOM = object()
+
+
+def _matcher(match, rebuild):
+    """The match for a view: `match` with the request's values, or `rebuild(view)` with
+    markers, which must apply exactly when the plain match does."""
+
+    def matcher(view):
+        if not view.marked:
+            return match
+        marked = rebuild(view)
+        if marked is None:
+            raise Uncacheable
+        return marked
+
+    return matcher
+
+
+class _View:
+    """The querysets one search state builds its statements from, either with the request's
+    values or, for the statement cache, with markers in their place."""
+
+    def __init__(self, plan, marked):
+        self.plan, self.marked = plan, marked
+        self.query = plan.search_query
+        if marked:
+            self.query = SearchQueryInput(SlotText(plan.query, "text"), self.query.embedding)
+
+    @cached_property
+    def documents(self):
+        plan = self.plan
+        if self.marked:
+            return plan._base.filter(_NotReusable())
+        return plan._excluded(plan._documents, False)
+
+    @cached_property
+    def base(self):
+        return self.plan._excluded(self.plan._base, self.marked)
+
+    @cached_property
+    def authorized(self):
+        plan = self.plan
+        authorization = _marked(plan._authorization, "a") if self.marked else plan._authorization
+        return plan._excluded(plan._base.filter(authorization), self.marked)
+
+    def branch(self, model):
+        branch = self.plan._branch(model)
+        if branch is None or not self.marked:
+            return branch
+        return _marked(branch, ("b", model._meta.label_lower))
+
+    @property
+    def scope_keys(self):
+        sql, params = self.plan._scope_keys
+        if self.marked:
+            params = tuple(Slot(("s", k)) for k in range(len(params)))
+        return sql, params
+
+
 class SearchPlan:
     def __init__(
         self,
@@ -385,17 +470,29 @@ class SearchPlan:
         self._verified = False
 
         self.search_query = SearchQueryInput(query, embedding)
-        self.base_documents = SearchDocument.objects.using(using).all()
-        self.documents = authorized_documents(self.base_documents, scopes, filters, self.access)
-        self.authorized = self.base_documents
+        self._base = SearchDocument.objects.using(using).all()
+        self._documents = authorized_documents(self._base, scopes, filters, self.access)
+        self._authorization = None
         if scopes:
             try:
                 # Strategies receive the lazy queryset. The tier queries reuse the compiled
                 # policy SQL instead of rebuilding every model scope for each statement.
-                self.authorized = self.base_documents.filter(compiled_filter(self.documents))
+                self._authorization = compiled_filter(self._documents)
             except EmptyResultSet:
                 scopes = {}
         self.scopes = scopes
+        # Results of earlier tiers that later database tiers exclude, see _exclude().
+        self._exclusions: list[tuple] = []
+        self._excluded_count = 0
+        self._views: dict[bool, _View] = {}
+        self._branches: dict = {}
+        # Request values by the slot their markers compile to, see statement_cache.
+        self._values: dict = {"text": query}
+        self._strings = {query}
+        self._cache_size, self._cache_verify = 0, False
+        if self._authorization is not None:
+            self._cache_size, self._cache_verify = statement_cache.configuration()
+            self._values.update(_slots("a", self._authorization.params))
         self.by_label = {
             model._meta.label_lower: (model, index) for model, (index, _) in scopes.items()
         }
@@ -471,7 +568,10 @@ class SearchPlan:
     @cached_property
     def _scope_keys(self):
         # Indexes with access keys use the key index instead of reading their policies.
-        return None if self.access else scope_keys(self.scopes)
+        keys = None if self.access else scope_keys(self.scopes)
+        if keys is not None:
+            self._values.update(_slots("s", keys[1]))
+        return keys
 
     @cached_property
     def _scope_cache_key(self):
@@ -485,38 +585,192 @@ class SearchPlan:
             return None
         return key
 
-    def _ranked_matches(self, match, limit, *, scope_first=False, optional_timeout_ms=None):
-        statement = values_statement(_matching_rows(match, self.authorized, self.priority, limit))
+    def _branch(self, model):
+        """The authorization of one model as a compiled filter, or None if it is empty."""
+        if model not in self._branches:
+            try:
+                branch = compiled_filter(
+                    authorized_documents(
+                        self._base, {model: self.scopes[model]}, self.filters, self.access
+                    )
+                )
+            except EmptyResultSet:
+                branch = None
+            else:
+                self._values.update(_slots(("b", model._meta.label_lower), branch.params))
+            self._branches[model] = branch
+        return self._branches[model]
+
+    def _view(self, marked):
+        view = self._views.get(marked)
+        if view is None:
+            view = self._views[marked] = _View(self, marked)
+        return view
+
+    def _exclude(self, groups):
+        """Exclude the results of earlier tiers from later database tiers.
+
+        Each group holds the (label, object IDs) pairs one tier selected; the groups of tiers
+        without a database strategy are combined and applied before the next one that has
+        one.
+        """
+        first = number = self._excluded_count
+        for group in groups:
+            for _, ids in group:
+                for object_id in ids:
+                    self._values[("x", number)] = object_id
+                    self._strings.add(object_id)
+                    number += 1
+        self._excluded_count = number
+        self._exclusions.append((first, groups))
+        self._views.clear()
+        self.__dict__.pop("_exclusion_shape", None)
+
+    def _excluded(self, queryset, marked):
+        for first, groups in self._exclusions:
+            number = first
+            selected_before = None
+            for group in groups:
+                exclude = Q(pk__in=[])
+                for label, ids in group:
+                    if marked:
+                        ids = [
+                            SlotText(object_id, ("x", number + n))
+                            for n, object_id in enumerate(ids)
+                        ]
+                    else:
+                        ids = list(ids)
+                    number += len(ids)
+                    exclude |= Q(content_type=label, object_id__in=ids)
+                selected_before = exclude if selected_before is None else selected_before | exclude
+            queryset = queryset.exclude(selected_before)
+        return queryset
+
+    @cached_property
+    def _exclusion_shape(self):
+        return tuple(
+            tuple(tuple((label, len(ids)) for label, ids in group) for group in groups)
+            for _, groups in self._exclusions
+        )
+
+    @cached_property
+    def _shape(self):
+        """What decides the SQL of every statement of this search, apart from the
+        statement's own site key: the database, the compiled authorization and the model
+        priorities. The authorization covers the models, their policies, access keys, filters,
+        schema versions and outbox state; its parameters are bound per request."""
+        settings_dict = connections[self.using].settings_dict
+        authorization = self._authorization
+        assert authorization is not None  # Statements are only built for authorized scopes.
+        return (
+            self.using,
+            settings_dict["ENGINE"],
+            client_side_binding(settings_dict),
+            authorization.sql,
+            len(authorization.params),
+            tuple((label, index.priority) for label, (_, index) in self.by_label.items()),
+        )
+
+    def _strategy_key(self, strategy, *methods):
+        """What decides the SQL of the strategy's matches, or None if they are not cached.
+
+        Built-in strategies are frozen dataclasses: their configuration and the methods the
+        statement calls determine the SQL. Other strategies opt in with
+        `statement_cache_key(query)`.
+        """
+        kind = type(strategy)
+        implementations = tuple(getattr(kind, method, None) for method in methods)
+        if kind in _BUILT_IN:
+            return (strategy, implementations)
+        shape = getattr(strategy, "statement_cache_key", None)
+        if shape is None:
+            return None
+        key = shape(self.search_query)
+        return None if key is None else (kind, key, implementations, _CUSTOM)
+
+    def _statement(self, site, build):
+        """The statement `build(view)` compiles, taken from the statement cache when `site`
+        is a key for its SQL apart from the search state in `_shape`."""
+        size = self._cache_size
+        if site is None or not size:
+            return build(self._view(False))
+        key = (self._shape, self._exclusion_shape, site)
+        try:
+            entry = statement_cache.cache.get(key)
+        except TypeError:  # An unhashable strategy configuration.
+            return build(self._view(False))
+        if entry is None:
+            try:
+                entry = statement_cache.template(
+                    build(self._view(True)),
+                    self._strings,
+                    text=self.query if site[1][-1] is _CUSTOM else None,
+                )
+            except statement_cache.Copied:
+                return build(self._view(False))
+            except Uncacheable:
+                entry = statement_cache.UNCACHEABLE
+            statement_cache.cache.put(key, entry, size)
+            if entry is not statement_cache.UNCACHEABLE:
+                self.stats.statement_cache_misses += 1
+        elif entry is not statement_cache.UNCACHEABLE:
+            self.stats.statement_cache_hits += 1
+        if entry is statement_cache.UNCACHEABLE:
+            return build(self._view(False))
+        statement = entry.bind(self._values)
+        if self._cache_verify:
+            statement_cache.verify(statement, build(self._view(False)))
+        return statement
+
+    def _ranked_matches(self, matcher, key, limit, *, scope_first=False, optional_timeout_ms=None):
+        large = (
+            scope_first and not self._scope_overflow and _known_large_scope(self._scope_cache_key)
+        )
+        keys = self._scope_keys if scope_first and not (self._scope_overflow or large) else None
+
+        def build(view):
+            match = matcher(view)
+            statement = values_statement(
+                _matching_rows(match, view.authorized, self.priority, limit)
+            )
+            if statement is None or keys is None:
+                return statement
+            by_key = values_statement(
+                _matching_rows(match, keyed_documents(view.authorized), self.priority, 1)
+            )
+            if by_key is None:
+                return statement
+            return scoped_statement(statement, by_key, view.scope_keys, limit) or statement
+
+        scope = keys and (keys[0], len(keys[1]), scope_first_module._SCOPE_LIMIT)
+        statement = self._statement(key and ("rows", key, limit, scope), build)
         if statement is None:
             return []
-        if scope_first and _known_large_scope(self._scope_cache_key):
+        if large:
             self._scope_overflow = True
-        keys = self._scope_keys if scope_first and not self._scope_overflow else None
-        bounded = None
-        if keys is not None:
-            by_key = values_statement(
-                _matching_rows(match, keyed_documents(self.authorized), self.priority, 1)
-            )
-            if by_key is not None:
-                bounded = scoped_statement(statement, by_key, keys, limit)
         if not (yield from self._arm()):
             return []
-        rows = yield from self._fetch(bounded or statement, optional_timeout_ms=optional_timeout_ms)
-        if bounded is not None and rows:
+        rows = yield from self._fetch(statement, optional_timeout_ms=optional_timeout_ms)
+        if statement.scoped and rows:
             self._scope_overflow, *rows = rows
             if self._scope_overflow:
                 _remember_large_scope(self._scope_cache_key)
         return rows
 
-    def _short_word_prefix(self, match, limit):
+    def _short_word_prefix(self, matcher, key, limit):
         if not (yield from self._arm()):
             return []
         groups = sorted(
             ((label, index.priority) for label, (_, index) in self.by_label.items()),
             key=lambda group: (-group[1], group[0]),
         )
-        probe = _word_prefix_probe(match, self.authorized, groups, limit)
-        rows = yield from self._fetch(values_statement(probe))
+        probe = self._statement(
+            key and ("probe", key, limit),
+            lambda view: values_statement(
+                _word_prefix_probe(matcher(view), view.authorized, groups, limit)
+            ),
+        )
+        rows = yield from self._fetch(probe)
         counts = Counter(row["content_type"] for row in rows)
         ahead: list[str] = []
         for label, _ in groups:
@@ -525,22 +779,75 @@ class SearchPlan:
                 # can improve the page, so avoid ranking the rest of this model.
                 selected = [row for row in rows if row["content_type"] == label]
                 if ahead and (yield from self._arm()):
-                    candidates = self.authorized.filter(content_type__in=ahead)
-                    indexed = _matching_rows(match, candidates, self.priority, limit)
-                    selected.extend((yield from self._fetch(values_statement(indexed))))
+                    earlier = tuple(ahead)
+                    indexed = self._statement(
+                        key and ("ahead", key, limit, earlier),
+                        lambda view: values_statement(
+                            _matching_rows(
+                                matcher(view),
+                                view.authorized.filter(content_type__in=earlier),
+                                self.priority,
+                                limit,
+                            )
+                        ),
+                    )
+                    selected.extend((yield from self._fetch(indexed)))
                 return selected
             ahead.append(label)
         if not (yield from self._arm()):
             return []
-        indexed = _matching_rows(match, self.authorized, self.priority, limit)
-        return (yield from self._fetch(values_statement(indexed)))
+        indexed = self._statement(
+            key and ("rows", key, limit, None),
+            lambda view: values_statement(
+                _matching_rows(matcher(view), view.authorized, self.priority, limit)
+            ),
+        )
+        return (yield from self._fetch(indexed))
+
+    def _short_identifier_prefix(self, strategy, remaining, fetch):
+        """Rows of a short identifier prefix that settle the tier at the highest boost."""
+        key = self._strategy_key(strategy, "_prefix_keywords")
+        # Probe only enough keyword rows to tell a broad prefix from a miss or a selective
+        # lookup. Authorization stays in the document queries.
+        sample = self._statement(
+            key and ("sample", key, remaining),
+            lambda view: values_statement(
+                strategy._prefix_keywords(view.query, self.using)
+                .order_by()
+                .values("boost")[:remaining]
+            ),
+        )
+        boosts = [row["boost"] for row in (yield from self._fetch(sample))]
+        if not boosts:
+            return None
+        if len(boosts) < remaining or MAX_FIELD_BOOST not in boosts or not (yield from self._arm()):
+            return []
+        strongest = [(model, self._branch(model)) for model in _strongest(self.scopes)]
+        key = self._strategy_key(strategy, "_prefix_keywords", "_highest_boost_match")
+        branches = tuple(
+            (model._meta.label_lower, None if branch is None else (branch.sql, len(branch.params)))
+            for model, branch in strongest
+        )
+
+        def build(view):
+            match = strategy._highest_boost_match(strategy._prefix_keywords(view.query, self.using))
+            predicates = [
+                (self.scopes[model][0].priority, predicate)
+                for model, _ in strongest
+                if (predicate := view.branch(model)) is not None
+            ]
+            highest = _constant_score_rows(match, view.base, predicates, fetch)
+            return None if highest is None else values_statement(highest)
+
+        statement = self._statement(key and ("highest", key, fetch, branches), build)
+        return (yield from self._fetch(statement))
 
     def steps(self):
         query, budget = self.query, self.budget
         words = query.rsplit(maxsplit=1)
         last_word = words[-1]
         can_probe_scope = len(self.scopes) > 1 and len(words) == 2 and len(last_word) > 4
-        selected_before = None
+        pending: list[tuple] = []
         tiers = sorted(self.db_tiers.keys() | self.provider_tiers.keys())
         for tier in tiers:
             remaining = self.limit - len(self.results)
@@ -550,12 +857,10 @@ class SearchPlan:
             fetch = remaining + self._margin
             strategies = self.db_tiers[tier]
             providers = self.provider_tiers[tier]
-            if selected_before is not None and strategies:
+            if pending and strategies:
                 # Exclude earlier results only when another database tier runs.
-                self.documents = self.documents.exclude(selected_before)
-                self.authorized = self.authorized.exclude(selected_before)
-                self.base_documents = self.base_documents.exclude(selected_before)
-                selected_before = None
+                self._exclude(tuple(pending))
+                pending = []
             tier_started = monotonic()
             candidates: dict[tuple[object, str], SearchResult] = {}
             for strategy in strategies:
@@ -579,39 +884,23 @@ class SearchPlan:
                     and any(hit.model is not None for hit in self.results)
                 ):
                     continue
-                match = strategy.match(self.search_query, self.documents, limit=fetch)
+                match = strategy.match(self.search_query, self._view(False).documents, limit=fetch)
                 if match is None:
                     continue
+                key = self._strategy_key(strategy, "match")
+                matcher = _matcher(
+                    match,
+                    lambda view, s=strategy, n=fetch: s.match(view.query, view.documents, limit=n),
+                )
                 rows = []
                 if type(strategy) is IdentifierMatch and strategy.prefix and len(query) <= 3:
                     if not (yield from self._arm()):
                         break
-                    keywords = strategy._prefix_keywords(self.search_query, self.using)
-                    # Probe only enough keyword rows to tell a broad prefix from a miss
-                    # or a selective lookup. Authorization stays in the document queries.
-                    sample = yield from self._fetch(
-                        values_statement(keywords.order_by().values("boost")[:remaining])
-                    )
-                    sample = [row["boost"] for row in sample]
-                    if not sample:
+                    rows = yield from self._short_identifier_prefix(strategy, remaining, fetch)
+                    if rows is None:
                         continue
-                    if (
-                        len(sample) == remaining
-                        and MAX_FIELD_BOOST in sample
-                        and (yield from self._arm())
-                    ):
-                        highest = _highest_prefix_rows(
-                            strategy._highest_boost_match(keywords),
-                            self.base_documents,
-                            self.scopes,
-                            self.filters,
-                            self.access,
-                            fetch,
-                        )
-                        if highest is not None:
-                            rows = yield from self._fetch(values_statement(highest))
                 if type(strategy) is FullTextPrefixMatch and len(last_word) <= 4:
-                    rows = yield from self._short_word_prefix(match, fetch)
+                    rows = yield from self._short_word_prefix(matcher, key, fetch)
                 elif len(rows) < remaining:
                     scope_first = (
                         can_probe_scope
@@ -619,7 +908,8 @@ class SearchPlan:
                         and not any(hit.model is not None for hit in self.results)
                     )
                     rows = yield from self._ranked_matches(
-                        match,
+                        matcher,
+                        key,
                         fetch,
                         scope_first=scope_first,
                         optional_timeout_ms=budget.fuzzy_timeout() if supplemental else None,
@@ -627,7 +917,14 @@ class SearchPlan:
                     if type(strategy) is FuzzyMatch and not supplemental and not rows:
                         fallback = strategy._whole_word_match(self.search_query)
                         if fallback is not None:
-                            rows = yield from self._ranked_matches(fallback, fetch)
+                            rows = yield from self._ranked_matches(
+                                _matcher(
+                                    fallback,
+                                    lambda view, s=strategy: s._whole_word_match(view.query),
+                                ),
+                                self._strategy_key(strategy, "_whole_word_match"),
+                                fetch,
+                            )
                 for result in _results(rows, strategy, self.by_label):
                     key = (result.model, result.object_id)
                     if key not in candidates or result.score > candidates[key].score:
@@ -665,11 +962,10 @@ class SearchPlan:
             for result in selected:
                 if result.model:
                     selected_by_model[result.model._meta.label_lower].append(result.object_id)
-            exclude = Q(pk__in=[])
-            for label, ids in selected_by_model.items():
-                exclude |= Q(content_type=label, object_id__in=ids)
             if selected_by_model:
-                selected_before = exclude if selected_before is None else selected_before | exclude
+                pending.append(
+                    tuple((label, tuple(ids)) for label, ids in selected_by_model.items())
+                )
         if self.access:
             yield from self._verify()
         if self.hydrate and self.results:

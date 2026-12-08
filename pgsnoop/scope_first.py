@@ -73,10 +73,12 @@ def scoped_statement(
         ) AS matches ON true
     """
 
+    decode_matches = indexed.decode
+
     def decode(rows):
         # The outer join supplies the decision even when neither rank query returns a hit.
         matches = [row[:-1] for row in rows if row[0] is not None]
-        return [rows[0][-1], *indexed.decode(matches)]
+        return [rows[0][-1], *decode_matches(matches)]
 
     return replace(
         indexed,
@@ -90,4 +92,5 @@ def scoped_statement(
             *indexed.params,
         ),
         decode=decode,
+        scoped=True,
     )
