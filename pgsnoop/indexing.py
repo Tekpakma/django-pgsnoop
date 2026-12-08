@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from typing import Any
 
+from django.core.exceptions import FieldDoesNotExist
 from django.db import models
 
 from .fields import KeywordField, StoredField, TextField
@@ -45,6 +46,9 @@ class Definition:
     # of its last hop: "stack" -> Server.stack, "stack__businessgroup" -> Stack.businessgroup.
     relations: dict[str, models.ForeignKey]
     access: tuple[KeyColumn, ...] = ()
+    # False when an outbox index may read columns not listed in `columns` (custom render() or
+    # a non-column source such as a Python property).
+    column_guarded: bool = True
 
     @property
     def projected(self) -> tuple[Column | KeyColumn, ...]:
@@ -112,12 +116,21 @@ def definition(model: type[models.Model], index: SearchIndex) -> Definition:
         raise ValueError("Declare description as a TextField.")
     relations = _relations(model, index)
 
-    columns = []
     declared: dict[str, TextField | StoredField] = {**fields, **stored}
+    if index.synchronization == "outbox":
+        outbox_columns = _outbox_columns(opts, relations, declared, index)
+        return Definition(
+            model,
+            index,
+            () if outbox_columns is None else outbox_columns,
+            relations,
+            _access(opts, relations, index),
+            column_guarded=outbox_columns is not None,
+        )
+
+    columns = []
     for name, field in declared.items():
         relation_name = _relation_name(relations, field.source, name)
-        if index.synchronization == "outbox":
-            continue
         source = _resolve(opts, relations, relation_name, field.source)
         last = field.source.rpartition("__")[2]
         if not source.concrete or (source.is_relation and last != source.attname):
@@ -141,6 +154,32 @@ def definition(model: type[models.Model], index: SearchIndex) -> Definition:
         address = isinstance(target, models.GenericIPAddressField)
         columns.append(Column(field, name, source.column, relation_name, address))
     return Definition(model, index, tuple(columns), relations, _access(opts, relations, index))
+
+
+def _outbox_columns(opts, relations, declared, index):
+    """Columns a default outbox render() reads, or None if it may read other columns."""
+    columns = []
+    guardable = type(index).render is SearchIndex.render
+    for name, field in declared.items():
+        # Always validate that every declared field's relation path is in dependencies.
+        relation_name = _relation_name(relations, field.source, name)
+        if not guardable:
+            continue
+        try:
+            source = _resolve(opts, relations, relation_name, field.source)
+        except FieldDoesNotExist:
+            guardable = False
+            continue
+        last = field.source.rpartition("__")[2]
+        if (
+            not source.concrete
+            or (source.is_relation and last != source.attname)
+            or source.generated
+        ):
+            guardable = False
+            continue
+        columns.append(Column(field, name, source.column, relation_name))
+    return tuple(columns) if guardable else None
 
 
 def _relation_name(relations, path, name):

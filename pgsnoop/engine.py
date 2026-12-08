@@ -18,7 +18,7 @@ from typing import Any
 from django.conf import settings
 from django.core.exceptions import EmptyResultSet
 from django.db import OperationalError, connections, transaction
-from django.db.models import BooleanField, Case, Expression, IntegerField, Q, Subquery, Value, When
+from django.db.models import BooleanField, Case, Expression, IntegerField, Subquery, Value, When
 from psycopg.errors import QueryCanceled
 
 from . import scope_first as scope_first_module
@@ -359,6 +359,29 @@ class _NotReusable(Expression):
         raise Uncacheable
 
 
+class _NotExcluded(Expression):
+    """Exclude (content_type, object_id) pairs returned by earlier tiers using two text[]
+    parameters, so the SQL does not depend on how many rows or models earlier tiers matched."""
+
+    conditional = True
+    output_field = BooleanField()
+
+    def __init__(self, labels, object_ids):
+        super().__init__()
+        self.labels = labels
+        self.object_ids = object_ids
+
+    def as_sql(self, compiler, connection):
+        table = compiler.quote_name_unless_alias(compiler.query.base_table)
+        return (
+            "NOT EXISTS (SELECT FROM unnest(%s::text[], %s::text[]) "
+            "AS pgsnoop_excluded(content_type, object_id) "
+            f'WHERE pgsnoop_excluded.content_type = {table}."content_type" '
+            f'AND pgsnoop_excluded.object_id = {table}."object_id")',
+            [self.labels, self.object_ids],
+        )
+
+
 def _marked(compiled, prefix):
     return CompiledFilter(
         compiled.sql, [Slot((prefix, k)) for k in range(len(compiled.params))], compiled.alias
@@ -482,8 +505,8 @@ class SearchPlan:
                 scopes = {}
         self.scopes = scopes
         # Results of earlier tiers that later database tiers exclude, see _exclude().
-        self._exclusions: list[tuple] = []
-        self._excluded_count = 0
+        self._excluded_labels: list[str] = []
+        self._excluded_ids: list[str] = []
         self._views: dict[bool, _View] = {}
         self._branches: dict = {}
         # Request values by the slot their markers compile to, see statement_cache.
@@ -614,44 +637,25 @@ class SearchPlan:
         without a database strategy are combined and applied before the next one that has
         one.
         """
-        first = number = self._excluded_count
         for group in groups:
-            for _, ids in group:
+            for label, ids in group:
                 for object_id in ids:
-                    self._values[("x", number)] = object_id
-                    self._strings.add(object_id)
-                    number += 1
-        self._excluded_count = number
-        self._exclusions.append((first, groups))
+                    self._excluded_labels.append(label)
+                    self._excluded_ids.append(object_id)
+        self._values["excluded_labels"] = list(self._excluded_labels)
+        self._values["excluded_ids"] = list(self._excluded_ids)
         self._views.clear()
-        self.__dict__.pop("_exclusion_shape", None)
 
     def _excluded(self, queryset, marked):
-        for first, groups in self._exclusions:
-            number = first
-            selected_before = None
-            for group in groups:
-                exclude = Q(pk__in=[])
-                for label, ids in group:
-                    if marked:
-                        ids = [
-                            SlotText(object_id, ("x", number + n))
-                            for n, object_id in enumerate(ids)
-                        ]
-                    else:
-                        ids = list(ids)
-                    number += len(ids)
-                    exclude |= Q(content_type=label, object_id__in=ids)
-                selected_before = exclude if selected_before is None else selected_before | exclude
-            queryset = queryset.exclude(selected_before)
-        return queryset
+        if not self._excluded_labels:
+            return queryset
+        if marked:
+            return queryset.filter(_NotExcluded(Slot("excluded_labels"), Slot("excluded_ids")))
+        return queryset.filter(_NotExcluded(list(self._excluded_labels), list(self._excluded_ids)))
 
-    @cached_property
+    @property
     def _exclusion_shape(self):
-        return tuple(
-            tuple(tuple((label, len(ids)) for label, ids in group) for group in groups)
-            for _, groups in self._exclusions
-        )
+        return bool(self._excluded_labels)
 
     @cached_property
     def _shape(self):

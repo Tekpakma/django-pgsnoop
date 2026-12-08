@@ -173,7 +173,7 @@ def _write(cursor, label, index, documents):
             LEFT JOIN upserted ON upserted.object_id = batch.object_id
             LEFT JOIN {DOCUMENT} existing ON existing.content_type = {content_type}
                 AND existing.object_id = batch.object_id
-            WHERE NOT batch.deleted
+            WHERE NOT batch.deleted AND coalesce(upserted.id, existing.id) IS NOT NULL
         ), desired AS ({desired}
         ), unwanted AS (
             DELETE FROM {KEYWORD} keyword USING documents document
@@ -333,7 +333,7 @@ def _publish(using, indexes, documents):
     while documents:
         with transaction.atomic(using=using), connections[using].cursor() as cursor:
             written = set()
-            for label in dict.fromkeys(document.event.content_type for document in documents):
+            for label in sorted({document.event.content_type for document in documents}):
                 group = [d for d in documents if d.event.content_type == label]
                 written |= _write(cursor, label, indexes[label][1], group)
             replaced += [d for d in documents if d.event.id not in written]

@@ -2,12 +2,18 @@
 
 ## 1.0.0 (unreleased)
 
-Release candidate `1.0.0rc1` contains everything below except the entries marked rc2, rc3, rc4
-or rc5; `1.0.0rc2` everything except the entries marked rc3, rc4 or rc5; `1.0.0rc3` everything
-except the entries marked rc4 or rc5; `1.0.0rc4` everything except the entries marked rc5;
-`1.0.0rc5` contains everything.
+Release candidate `1.0.0rc1` contains everything below except the entries marked rc2, rc3, rc4,
+rc5 or rc6; `1.0.0rc2` everything except the entries marked rc3, rc4, rc5 or rc6; `1.0.0rc3`
+everything except the entries marked rc4, rc5 or rc6; `1.0.0rc4` everything except the entries
+marked rc5 or rc6; `1.0.0rc5` everything except the entries marked rc6; `1.0.0rc6` contains
+everything.
 
 ### Upgrade notes
+
+- rc6: **Regenerate the trigger migrations** of outbox indexes that use the default `render()`
+  with `pgsnoop_makemigrations` and apply them. Their update triggers now ignore writes that
+  only touch unindexed columns, see Changes. Applying the migration replaces the trigger
+  functions in place and needs no rebuild.
 
 - rc5: **Regenerate the trigger migrations** with `pgsnoop_makemigrations` and apply them. The
   update triggers of indexes with dependencies, and of trigger-mode indexes, compare old and new
@@ -49,6 +55,20 @@ except the entries marked rc4 or rc5; `1.0.0rc4` everything except the entries m
   encodings as `pgsnoop.E006`.
 
 ### Changes
+
+- rc6: Outbox indexes that keep the default `SearchIndex.render()` and declare concrete column
+  sources now guard their root and related-table update triggers on those columns, like trigger
+  mode already does. Writes to unindexed columns no longer queue outbox or related events or
+  hide the unchanged document while pending. Indexes that override `render()` or read Python
+  properties keep watching all columns.
+- rc6: Excluded results from earlier tiers are passed to later tiers as two `text[]` parameters
+  (`unnest`) instead of one `IN (...)` predicate per tier and model. Later tiers now share one
+  statement-cache entry regardless of how many results or which models earlier tiers matched,
+  avoiding cache misses and LRU churn on broad queries.
+- rc6: Cached statement row decoders no longer close over the compiling thread's Django
+  `DatabaseWrapper`; they resolve `connections[alias]` on the calling thread instead.
+- rc6: Batched outbox writes ignore rows whose concurrent identical insert left no document ID
+  in the snapshot, and publish models in sorted label order for consistent lock ordering.
 
 - rc5: Bulk updates no longer slow down quadratically once a connection has run single-row
   writes. PL/pgSQL keeps the plan each trigger statement got on its first call, usually with a

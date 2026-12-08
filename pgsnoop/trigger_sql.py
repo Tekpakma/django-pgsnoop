@@ -386,7 +386,16 @@ def _outbox_events(spec, root, related):
         ("update", ("old_rows", "new_rows")),
         ("delete", ("old_rows",)),
     ):
-        ids = _union([f"SELECT {root_pk}::text FROM {row}" for row in rows])
+        if event == "update" and spec.column_guarded:
+            ids = _union(
+                _changed_keys(
+                    spec.model._meta.pk.column,
+                    [c for c in _root_columns(spec) if c != spec.model._meta.pk.column],
+                    [(f"{{row}}_row.{root_pk}::text",)],
+                )
+            )
+        else:
+            ids = _union([f"SELECT {root_pk}::text FROM {row}" for row in rows])
         yield event, rows, 0, root, enqueue_sql(label, ids).rstrip() + ";"
     # Inserting a related row changes no root's path by itself: a root reaches a row only
     # through a foreign key on the path, writing that foreign key queues an event of its own,
@@ -403,9 +412,12 @@ def _outbox_events(spec, root, related):
                         f"SELECT {literal(path)}, old_row.{target}::text FROM old_rows old_row"
                     )
                 else:
-                    # A Python renderer may read any column of a related row.
+                    # A custom Python renderer or property source may read any column.
+                    columns = _path_columns(spec, path) if spec.column_guarded else None
                     output = (literal(path), f"{{row}}_row.{target}::text")
-                    keys += _changed_keys(reference.related_model._meta.pk.column, None, [output])
+                    keys += _changed_keys(
+                        reference.related_model._meta.pk.column, columns, [output]
+                    )
             yield event, rows, number, source, related_sql(label, _union(keys)).rstrip() + ";"
 
 

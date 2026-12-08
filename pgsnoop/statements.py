@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from django.core.exceptions import EmptyResultSet
+from django.db import connections
 from django.db.models import Value
 from django.db.models.expressions import Col
 
@@ -38,12 +39,14 @@ def _converted(compiler, rows):
     return compiler.results_iter([rows])
 
 
-def _converter(compiler):
-    """Django's row conversion for the compiled columns, without keeping the query.
+def _converter(compiler, using):
+    """Django's row conversion for the compiled columns, without keeping the query or
+    connection.
 
-    Statements can be cached across requests, and the query holds the values of the request
-    that compiled it. Converters of computed columns, such as a score, only read the output
-    field, so they receive a stand-in instead of an expression that may hold the search text.
+    Statements can be cached across requests and threads, and the query holds the values of
+    the request that compiled it while the connection belongs to the compiling thread.
+    Converters of computed columns, such as a score, only read the output field, so they
+    receive a stand-in instead of an expression that may hold the search text.
     """
     fields = [column[0] for column in compiler.select[: compiler.col_count]]
     if compiler.has_composite_fields(fields):  # pragma: no cover - not used by search
@@ -52,7 +55,6 @@ def _converter(compiler):
         (position, functions, expression if isinstance(expression, Col) else _stand_in(expression))
         for position, (functions, expression) in compiler.get_converters(fields).items()
     ]
-    connection = compiler.connection
     width = compiler.col_count if compiler.has_extra_select else None
 
     def convert(rows):
@@ -60,6 +62,7 @@ def _converter(compiler):
             rows = [row[:width] for row in rows]
         if not converters:
             return rows
+        connection = connections[using]
         converted = []
         for row in rows:
             row = list(row)
@@ -89,7 +92,7 @@ def values_statement(queryset) -> Statement | None:
         names = list(selected)
     else:
         names = [*query.extra_select, *query.values_select, *query.annotation_select]
-    convert = _converter(compiler)
+    convert = _converter(compiler, queryset.db)
 
     def decode(rows):
         return [dict(zip(names, row, strict=True)) for row in convert(rows)]

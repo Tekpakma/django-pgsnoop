@@ -13,7 +13,9 @@ import threading
 from dataclasses import dataclass
 from unittest.mock import patch
 
+import psycopg
 from django.core.exceptions import ImproperlyConfigured
+from django.db.backends.base.base import BaseDatabaseWrapper
 from django.db.models import BooleanField, Q, Value
 from django.db.models.expressions import RawSQL
 from django.test import TestCase, TransactionTestCase, override_settings
@@ -497,12 +499,17 @@ class StatementCacheTests(Harness, TestCase):
         ids = {str(pk) for pk in Customer.objects.values_list("pk", flat=True)}
         seen = set()
 
+        kept_connections: list[type] = []
+
         def strings(value, depth=0):
             if id(value) in seen or depth > 40:
                 return
             seen.add(id(value))
-            if type(value).__module__.startswith(("django.db.backends", "psycopg")):
-                return  # The connection the converters receive, not part of the entry.
+            if isinstance(
+                value, (BaseDatabaseWrapper, psycopg.Connection, psycopg.AsyncConnection)
+            ):
+                kept_connections.append(type(value))
+                return
             if isinstance(value, str):
                 yield value
             elif isinstance(value, (tuple, list, set, frozenset)):
@@ -522,11 +529,31 @@ class StatementCacheTests(Harness, TestCase):
                     yield from strings(getattr(value, name, None), depth + 1)
 
         kept = set(strings(list(statement_cache.cache._entries.items())))
+        self.assertFalse(kept_connections, f"Cached entries keep connections: {kept_connections}")
         self.assertGreater(len(statement_cache.cache._entries), 5)
         self.assertTrue(any("pgsnoop_scope_keys" in text for text in kept))
         self.assertFalse(secret in kept, "The search text is kept.")
         self.assertFalse("CX-012" in kept, "The search text is kept.")
         self.assertFalse(kept & ids - {"1", "2", "3"}, "Excluded IDs are kept.")
+
+    def test_exclusions_share_one_cache_entry_regardless_of_count_or_model(self):
+        # Different numbers of earlier hits across different models must reuse the same
+        # cached later-tier SQL instead of multiplying cache entries.
+        ctx = self.contexts[2]
+        for query in ("CX-012", "nordwind", "CX-01"):
+            self.compare(query=query, context=ctx, limit=5)
+        seen = []
+
+        def record(sender, stats, **kwargs):
+            seen.append(stats)
+
+        search_completed.connect(record, weak=False)
+        try:
+            search.search(query="CX-00", context=ctx, limit=5, options=OPTIONS)
+        finally:
+            search_completed.disconnect(record)
+        self.assertEqual(seen[-1].statement_cache_misses, 0)
+        self.assertGreater(seen[-1].statement_cache_hits, 0)
 
     def test_patched_strategy_methods_get_their_own_entries(self):
         ctx = self.contexts[0]

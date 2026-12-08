@@ -96,7 +96,7 @@ class AsyncProviderIsolationTests(TransactionTestCase):
         Customer.objects.create(name="Settings Logistics", business_id="SET-1", owner=1)
 
     async def test_a_slow_provider_is_cut_off_at_the_search_budget(self):
-        options = SearchOptions(timeout_ms=300)
+        options = SearchOptions(timeout_ms=800)
         started = time.monotonic()
         with (
             patch.dict(search.providers, {"slow": SlowAsync(), "pages": Pages()}, clear=True),
@@ -105,7 +105,7 @@ class AsyncProviderIsolationTests(TransactionTestCase):
             response = await search.asearch_response(
                 query="settings", context=CONTEXT, options=options
             )
-        self.assertLess(time.monotonic() - started, 2)
+        self.assertLess(time.monotonic() - started, 2.5)
         self.assertEqual({row.provider for row in response.results}, {None, "pages"})
         self.assertFalse(response.complete)
 

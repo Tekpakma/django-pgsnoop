@@ -13,7 +13,16 @@ from django.test import TestCase, TransactionTestCase, tag
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
-from pgsnoop import KeywordField, RenderedDocument, search
+from pgsnoop import (
+    KeywordField,
+    RenderedDocument,
+    SearchContext,
+    SearchIndex,
+    StoredField,
+    TextField,
+    search,
+)
+from pgsnoop.indexing import definition
 from pgsnoop.maintenance import refresh_index
 from pgsnoop.models import OutboxEvent, RelatedEvent, SearchDocument, SearchKeyword
 from pgsnoop.outbox import BatchResult, OutboxLag, drain, enqueue, lag, process_batch
@@ -25,6 +34,7 @@ from .catalog.models import (
     Group,
     Network,
     Pool,
+    Region,
     Shipment,
     Subnet,
     Supplier,
@@ -130,6 +140,55 @@ class DeferredFanOutTests(TransactionTestCase):
         Supplier.objects.filter(code="S-10").delete()
         drain()
         self.assertEqual(shipment(crate.pk)[1], {})
+
+    def test_unindexed_updates_skip_the_outbox_unless_render_is_overridden(self):
+        region_a = Region.objects.create(name="North")
+        region_b = Region.objects.create(name="South")
+        country = Country.objects.create(name="Norway", region=region_a)
+        supplier = Supplier.objects.create(code="S-1", name="Fjord", country=country)
+        crate = Shipment.objects.create(owner=1, title="Crate", supplier=supplier)
+        article = Article.objects.create(owner=1, name="Routes", body="text", country=country)
+        drain()
+
+        # Shipment uses the default render() on concrete columns: unindexed writes queue nothing
+        # and leave the document visible.
+        Shipment.objects.filter(pk=crate.pk).update(owner=2)
+        Country.objects.filter(pk=country.pk).update(region=region_b)
+        self.assertFalse(OutboxEvent.objects.filter(content_type="catalog.shipment").exists())
+        self.assertFalse(RelatedEvent.objects.filter(content_type="catalog.shipment").exists())
+        self.assertEqual(
+            [
+                row.object_id
+                for row in search.search(
+                    query="Crate", context=SearchContext(attributes={"principal": 2})
+                )
+            ],
+            [str(crate.pk)],
+        )
+
+        # Article overrides render(), so any root or related write still queues it.
+        self.assertTrue(RelatedEvent.objects.filter(content_type="catalog.article").exists())
+        drain()
+        Article.objects.filter(pk=article.pk).update(owner=2)
+        self.assertTrue(OutboxEvent.objects.filter(content_type="catalog.article").exists())
+        drain()
+
+        # Non-column sources (properties or FK objects whose __str__ may read other columns)
+        # disable column guards automatically.
+        class PropertyIndex(SearchIndex[Shipment]):
+            synchronization = "outbox"
+            title = TextField("computed_title")
+
+        class RelationObjectIndex(SearchIndex[Shipment]):
+            synchronization = "outbox"
+            dependencies = ("supplier",)
+            title = TextField("title")
+            supplier = StoredField("supplier")
+
+        self.assertTrue(definition(Shipment, search.indexes[Shipment]).column_guarded)
+        self.assertFalse(definition(Article, search.indexes[Article]).column_guarded)
+        self.assertFalse(definition(Shipment, PropertyIndex()).column_guarded)
+        self.assertFalse(definition(Shipment, RelationObjectIndex()).column_guarded)
 
     def test_writes_to_outbox_indexes_take_no_advisory_lock(self):
         with transaction.atomic():

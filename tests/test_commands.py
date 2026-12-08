@@ -107,7 +107,7 @@ class MakeMigrationsCommandTests(SimpleTestCase):
     def test_check_and_dry_run_describe_changes_without_writing(self):
         self.changed_contract()
         expected = [
-            "catalog.0012_search_triggers",
+            "catalog.0013_search_triggers",
             "  - Remove search synchronization triggers for catalog.contract",
             "  - Install search synchronization triggers for catalog.contract",
             "  - Remove search synchronization triggers for catalog.customer",
@@ -131,7 +131,7 @@ class MakeMigrationsCommandTests(SimpleTestCase):
     def test_writes_a_loadable_migration_that_removes_and_installs_the_frozen_sql(self):
         self.changed_contract()
         output = run("pgsnoop_makemigrations", "catalog", name="contract_v2")
-        path = self.directory / "0012_contract_v2.py"
+        path = self.directory / "0013_contract_v2.py"
         self.assertEqual(list(self.directory.iterdir()), [path])
         self.assertIn(f"    {path}", output.splitlines())
         self.formatters.assert_called_once_with([str(path)])
@@ -140,7 +140,7 @@ class MakeMigrationsCommandTests(SimpleTestCase):
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         migration = module.Migration
-        self.assertIn(("catalog", "0011_search_triggers"), migration.dependencies)
+        self.assertIn(("catalog", "0012_search_triggers"), migration.dependencies)
         self.assertIn(("pgsnoop", "0005_access_keys_index"), migration.dependencies)
         self.assertTrue(all(isinstance(op, SearchTriggers) for op in migration.operations))
         self.assertEqual(
