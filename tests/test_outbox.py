@@ -1,14 +1,19 @@
+import importlib.util
 import json
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
 from datetime import timedelta
 from io import StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event
 from unittest.mock import patch
 
 from django.core.management import call_command
 from django.db import connection, transaction
 from django.db.migrations.executor import MigrationExecutor
+from django.db.migrations.loader import MigrationLoader
+from django.db.migrations.writer import MigrationWriter
 from django.test import TestCase, TransactionTestCase, tag
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
@@ -22,8 +27,10 @@ from pgsnoop import (
     TextField,
     search,
 )
+from pgsnoop.checks import check_database
 from pgsnoop.indexing import definition
 from pgsnoop.maintenance import refresh_index
+from pgsnoop.migration_plan import _SQL, _SQLSerializer, build_migrations, pending_changes
 from pgsnoop.models import OutboxEvent, RelatedEvent, SearchDocument, SearchKeyword
 from pgsnoop.outbox import BatchResult, OutboxLag, drain, enqueue, lag, process_batch
 
@@ -692,3 +699,136 @@ class RelatedEventMigrationTests(TransactionTestCase):
         Country.objects.filter(pk=country.pk).update(name="Belize")
         # One related event for each outbox index that reads countries.
         self.assertEqual(process_batch(), BatchResult(1, 0, 2))
+
+    def test_full_migration_roundtrip_forward_and_backward(self):
+        # Downgrade across all trigger migrations and every pgsnoop migration (including
+        # CONCURRENTLY index removal/rebuild in 0005), then migrate back to the leaves.
+        self.migrate([("pgsnoop", "0001_initial"), ("catalog", "0002_contract_address")])
+        try:
+            self.migrate(None)
+        finally:
+            self.migrate(None)
+        self.assertEqual(check_database(None, databases=["default"]), [])
+        group = Group.objects.create(name="Alpha")
+        network = Network.objects.create(name="Net", group=group)
+        subnet = Subnet.objects.create(name="Sub", network=network)
+        pool = Pool.objects.create(name="Pool", subnet=subnet)
+        vip = VirtualAddress.objects.create(name="vip-roundtrip", pool=pool)
+        Customer.objects.create(name="Roundtrip", owner=1, business_id="RT-1")
+        self.assertEqual(drain(), BatchResult(1, 0, 0))
+        self.assertEqual(find("RT-1")[0].title, "Roundtrip")
+        hits = search.search(
+            query="vip-roundtrip",
+            context=SearchContext(attributes={"groups": [group.pk]}),
+            models=[VirtualAddress],
+        )
+        self.assertEqual([row.object_id for row in hits], [str(vip.pk)])
+
+    def test_index_upgrade_migration_rebuild_and_rollback(self):
+        # End-to-end upgrade: bump an existing outbox index (new StoredField + schema_version 2)
+        # and register a new model, apply the generated migration, rebuild, verify live triggers,
+        # then roll the migration back cleanly.
+        region = Region.objects.create(name="Nordics")
+        country = Country.objects.create(name="Sweden", region=region)
+        supplier = Supplier.objects.create(code="S-UP", name="Baltic", country=country)
+        crate = Shipment.objects.create(owner=1, title="Turbine", supplier=supplier)
+        drain()
+        # Leave one pending event queued before the upgrade migration runs.
+        pending = Shipment.objects.create(owner=1, title="Generator", supplier=supplier)
+
+        class ShipmentV2Index(SearchIndex[Shipment]):
+            synchronization = "outbox"
+            schema_version = 2
+            dependencies = ("supplier__country",)
+            title = TextField("title", boost=5)
+            supplier = TextField("supplier__name")
+            country = StoredField("supplier__country__name")
+            supplier_code = StoredField("supplier__code")
+
+            def scope_queryset(self, queryset, context):
+                return queryset.filter(owner=context.attributes.get("principal"))
+
+        class RegionIndex(SearchIndex[Region]):
+            synchronization = "outbox"
+            title = TextField("name", boost=5)
+
+            def scope_queryset(self, queryset, context):
+                return queryset
+
+        original_shipment = search.indexes[Shipment]
+        applied_ops = []
+        try:
+            search.indexes[Shipment] = ShipmentV2Index()
+            search.indexes[Region] = RegionIndex()
+            loader = MigrationLoader(None, ignore_no_migrations=True)
+            changes, related = pending_changes(loader=loader)
+            (planned,) = build_migrations(changes, related, loader=loader)
+            MigrationWriter.register_serializer(_SQL, _SQLSerializer)
+            with TemporaryDirectory() as directory:
+                path = Path(directory) / f"{planned.name}.py"
+                path.write_text(MigrationWriter(planned).as_string(), encoding="utf-8")
+                spec = importlib.util.spec_from_file_location("upgrade_migration", path)
+                assert spec is not None and spec.loader is not None
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                migration_cls = module.Migration
+
+            # Before applying the upgrade migration, deploy checks report outdated/missing triggers.
+            errors = check_database(None, databases=["default"])
+            self.assertTrue(any(error.id == "pgsnoop.E004" for error in errors))
+
+            with connection.schema_editor() as editor:
+                for operation in migration_cls.operations:
+                    operation.database_forwards("catalog", editor, None, None)
+                    applied_ops.append(operation)
+
+            self.assertEqual(check_database(None, databases=["default"]), [])
+            # Existing v1 document is hidden until rebuilt; queued pre-upgrade event survives.
+            ctx = SearchContext(attributes={"principal": 1})
+            self.assertEqual(search.search(query="Turbine", context=ctx, models=[Shipment]), [])
+            self.assertTrue(
+                OutboxEvent.objects.filter(
+                    content_type="catalog.shipment", object_id=str(pending.pk)
+                ).exists()
+            )
+
+            out = StringIO()
+            call_command("pgsnoop_rebuild", "catalog.Shipment", "catalog.Region", stdout=out)
+            doc = SearchDocument.objects.get(
+                content_type="catalog.shipment", object_id=str(crate.pk)
+            )
+            self.assertEqual(doc.schema_version, 2)
+            self.assertEqual(doc.metadata["supplier_code"], "S-UP")
+            self.assertEqual(
+                [
+                    r.object_id
+                    for r in search.search(query="Turbine", context=ctx, models=[Shipment])
+                ],
+                [str(crate.pk)],
+            )
+            self.assertEqual(
+                [r.object_id for r in search.search(query="Nordics", context=ctx, models=[Region])],
+                [str(region.pk)],
+            )
+
+            # Column-guarded triggers work on the upgraded index: unindexed writes queue nothing.
+            Shipment.objects.filter(pk=crate.pk).update(owner=2)
+            self.assertFalse(OutboxEvent.objects.filter(content_type="catalog.shipment").exists())
+            Region.objects.filter(pk=region.pk).update(name="Scandinavia")
+            drain()
+            self.assertEqual(
+                [
+                    r.object_id
+                    for r in search.search(query="Scandinavia", context=ctx, models=[Region])
+                ],
+                [str(region.pk)],
+            )
+        finally:
+            if applied_ops:
+                with connection.schema_editor() as editor:
+                    for operation in reversed(applied_ops):
+                        operation.database_backwards("catalog", editor, None, None)
+            search.indexes[Shipment] = original_shipment
+            search.indexes.pop(Region, None)
+        # After rollback and restoring v1 registrations, deploy checks pass again.
+        self.assertEqual(check_database(None, databases=["default"]), [])
